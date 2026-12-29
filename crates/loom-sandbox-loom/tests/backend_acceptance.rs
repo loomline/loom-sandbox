@@ -206,6 +206,7 @@ async fn search_backend_skips_symlinks_and_denied_paths() {
         .collect::<String>();
     assert!(text.contains("visible.txt"), "{text}");
     assert!(!text.contains("escape.txt"), "{text}");
+    assert!(!text.contains(".git/config"), "{text}");
 
     let result = backend
         .grep(
@@ -228,6 +229,48 @@ async fn search_backend_skips_symlinks_and_denied_paths() {
         .collect::<String>();
     assert!(text.contains("visible.txt:1:needle here"), "{text}");
     assert!(!text.contains("secret.txt"), "{text}");
+    assert!(!text.contains(".git/config"), "{text}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn write_atomic_preserves_existing_permissions_and_uses_creatable_mode_for_new_files() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let ws = workspace();
+    let script = ws.path().join("run.sh");
+    std::fs::write(&script, b"#!/bin/sh\necho old\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let backend = SandboxFsBackend::new(SandboxPolicy::workspace_default(ws.path()));
+    let cancel = CancellationToken::new();
+    backend
+        .write_atomic(
+            &script,
+            b"#!/bin/sh\necho new\n",
+            FsWriteOptions::new(ws.path(), "run.sh"),
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+    let mode = std::fs::metadata(&script).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o755, "existing executable bit must be preserved");
+
+    let fresh = ws.path().join("fresh.txt");
+    backend
+        .write_atomic(
+            &fresh,
+            b"new",
+            FsWriteOptions::new(ws.path(), "fresh.txt"),
+            cancel,
+        )
+        .await
+        .unwrap();
+    let fresh_mode = std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        fresh_mode & 0o600,
+        0o600,
+        "new files must be owner-readable/writable like normal writes"
+    );
 }
 
 #[tokio::test]
@@ -342,6 +385,8 @@ fn stats_footer_format() {
     stats.record(loom_sandbox_core::DenyKind::Read);
     stats.record(loom_sandbox_core::DenyKind::Network);
     assert_eq!(stats.footer_count(), "2 (r:1 w:0 net:1)");
+    stats.record(loom_sandbox_core::DenyKind::Escalation);
+    assert_eq!(stats.footer_count(), "3 (r:1 w:0 net:1 other:1)");
 }
 
 #[tokio::test]

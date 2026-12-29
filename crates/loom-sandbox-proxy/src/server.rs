@@ -105,8 +105,10 @@ impl ProxyState {
                         return true;
                     }
                 }
-                // Reject raw IP literals unless explicitly allowlisted above.
-                if host.parse::<std::net::IpAddr>().is_ok() {
+                // Reject raw IP literals (including legacy numeric IPv4 forms
+                // that getaddrinfo resolves to an address) unless explicitly
+                // allowlisted above.
+                if is_ip_literal(&host) {
                     self.record_denial(&host, "direct IP target is not allowlisted");
                     return false;
                 }
@@ -355,8 +357,18 @@ pub async fn start_proxy(config: ProxyConfig) -> Result<ProxyHandle, SandboxErro
                     match accepted {
                         Ok((stream, _peer)) => {
                             let conn_state = Arc::clone(&loop_state);
+                            let mut conn_shutdown = shutdown_rx.clone();
                             tokio::spawn(async move {
-                                let _ = handle_connection(stream, conn_state).await;
+                                tokio::select! {
+                                    _ = handle_connection(stream, conn_state) => {}
+                                    _ = async {
+                                        while conn_shutdown.changed().await.is_ok() {
+                                            if *conn_shutdown.borrow() {
+                                                break;
+                                            }
+                                        }
+                                    } => {}
+                                }
                             });
                         }
                         Err(_) => break,
@@ -428,16 +440,23 @@ async fn handle_http(mut client: TcpStream, state: Arc<ProxyState>) -> Result<()
                 .await;
             return Ok(());
         }
+        let normalized = normalize_host(&host);
+        let upstream = match TcpStream::connect((normalized.as_str(), port)).await {
+            Ok(stream) => stream,
+            Err(_) => {
+                let _ = client.write_all(BAD_GATEWAY_RESPONSE).await;
+                return Ok(());
+            }
+        };
         client
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             .await
             .map_err(|err| SandboxError::execution(format!("write CONNECT response: {err}")))?;
         client.flush().await.ok();
-        let normalized = normalize_host(&host);
         if state.credentials.has_binding_for(&normalized) {
-            return mitm_https(client, &normalized, port, state).await;
+            return mitm_https(client, &normalized, port, state, upstream).await;
         }
-        return tunnel(client, &host, port).await;
+        return copy_tunnel(client, upstream).await;
     }
 
     // Plain HTTP proxy request.
@@ -469,26 +488,36 @@ async fn handle_http(mut client: TcpStream, state: Arc<ProxyState>) -> Result<()
             return Ok(());
         }
     };
-    let authority = host_header_value(&host, port, 80);
+    let normalized = normalize_host(&host);
+    let authority = host_header_value(&normalized, port, 80);
     let rewritten = rewrite_request(
         &state,
-        &host,
+        &normalized,
         &method,
         &target,
         &version,
         request,
         Some(&authority),
     );
-    let mut upstream = TcpStream::connect((host.as_str(), port))
+    let mut upstream = TcpStream::connect((normalized.as_str(), port))
         .await
-        .map_err(|err| SandboxError::execution(format!("connect upstream {host}:{port}: {err}")))?;
+        .map_err(|err| {
+            SandboxError::execution(format!("connect upstream {normalized}:{port}: {err}"))
+        })?;
     upstream
         .write_all(&rewritten)
         .await
         .map_err(|err| SandboxError::execution(format!("write upstream: {err}")))?;
     upstream.flush().await.ok();
-    let response = read_to_end_timeout(&mut upstream).await;
-    let Some(rewritten) = rewrite_http_response(&response, &state.credentials) else {
+    let Some(response) = read_http_response(&mut upstream, &method).await else {
+        let _ = client.write_all(BAD_GATEWAY_RESPONSE).await;
+        return Ok(());
+    };
+    let Some(rewritten) = rewrite_http_response(
+        &response,
+        &state.credentials,
+        method.eq_ignore_ascii_case("HEAD"),
+    ) else {
         let _ = client.write_all(BAD_GATEWAY_RESPONSE).await;
         return Ok(());
     };
@@ -505,6 +534,7 @@ async fn mitm_https(
     host: &str,
     port: u16,
     state: Arc<ProxyState>,
+    upstream_tcp: TcpStream,
 ) -> Result<(), SandboxError> {
     let server_config = state.ca.server_config_for(host)?;
     let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
@@ -533,9 +563,6 @@ async fn mitm_https(
         request,
         Some(&authority),
     );
-    let upstream_tcp = TcpStream::connect((host, port))
-        .await
-        .map_err(|err| SandboxError::execution(format!("connect upstream {host}:{port}: {err}")))?;
     let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
         .map_err(|err| SandboxError::execution(format!("invalid SNI host {host}: {err}")))?;
     let connector = tokio_rustls::TlsConnector::from(Arc::clone(&state.upstream_tls));
@@ -548,8 +575,16 @@ async fn mitm_https(
         .await
         .map_err(|err| SandboxError::execution(format!("write upstream TLS: {err}")))?;
     upstream_tls.flush().await.ok();
-    let response = read_to_end_timeout(&mut upstream_tls).await;
-    let Some(rewritten) = rewrite_http_response(&response, &state.credentials) else {
+    let Some(response) = read_http_response(&mut upstream_tls, &method).await else {
+        let _ = tls_client.write_all(BAD_GATEWAY_RESPONSE).await;
+        tls_client.shutdown().await.ok();
+        return Ok(());
+    };
+    let Some(rewritten) = rewrite_http_response(
+        &response,
+        &state.credentials,
+        method.eq_ignore_ascii_case("HEAD"),
+    ) else {
         let _ = tls_client.write_all(BAD_GATEWAY_RESPONSE).await;
         tls_client.shutdown().await.ok();
         return Ok(());
@@ -563,15 +598,8 @@ async fn mitm_https(
     Ok(())
 }
 
-async fn tunnel(mut client: TcpStream, host: &str, port: u16) -> Result<(), SandboxError> {
-    let mut upstream = TcpStream::connect((host, port))
-        .await
-        .map_err(|err| SandboxError::execution(format!("connect {host}:{port}: {err}")))?;
-    let _ = tokio::time::timeout(
-        IO_TIMEOUT,
-        tokio::io::copy_bidirectional(&mut client, &mut upstream),
-    )
-    .await;
+async fn copy_tunnel(mut client: TcpStream, mut upstream: TcpStream) -> Result<(), SandboxError> {
+    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
     Ok(())
 }
 
@@ -632,8 +660,19 @@ async fn handle_socks5(mut client: TcpStream, state: Arc<ProxyState>) -> Result<
         client.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]).await.ok();
         return Ok(());
     }
+    let normalized = normalize_host(&host);
+    let upstream = match TcpStream::connect((normalized.as_str(), port)).await {
+        Ok(stream) => stream,
+        Err(_) => {
+            client.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await.ok();
+            return Ok(());
+        }
+    };
     client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.ok();
-    tunnel(client, &host, port).await
+    if state.credentials.has_binding_for(&normalized) {
+        return mitm_https(client, &normalized, port, state, upstream).await;
+    }
+    copy_tunnel(client, upstream).await
 }
 
 async fn read_http_head<S: AsyncRead + Unpin>(
@@ -753,6 +792,36 @@ fn validate_head(head: &str) -> Result<(), ()> {
     Ok(())
 }
 
+/// Detect direct IP literals and legacy numeric IPv4 forms (`2130706433`,
+/// `0x7f000001`, `0177.0.0.1`, `127.1`) that resolver libraries map to an IP.
+fn is_ip_literal(host: &str) -> bool {
+    let host = normalize_host(host);
+    if host.is_empty() {
+        return false;
+    }
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    if host.contains(':') {
+        return false;
+    }
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return false;
+    }
+    parts.iter().all(|part| {
+        let part = part.trim();
+        if part.is_empty() {
+            return false;
+        }
+        if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+            !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        } else {
+            part.bytes().all(|b| b.is_ascii_digit())
+        }
+    })
+}
+
 fn host_header_value(host: &str, port: u16, default_port: u16) -> String {
     let host_part = if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]")
@@ -808,16 +877,28 @@ fn decode_chunked_body(body: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Rewrite an upstream response so credentials can never be echoed back:
-/// decode chunked framing, redact headers and body, refuse unsupported content
-/// encodings when credentials are configured, and emit exact Content-Length.
-fn rewrite_http_response(response: &[u8], credentials: &CredentialStore) -> Option<Vec<u8>> {
+/// decode chunked framing, redact headers/status/body, refuse unsupported
+/// content encodings when credentials are configured, and emit exact
+/// Content-Length (preserving bodiless HEAD/204/304 metadata).
+fn rewrite_http_response(
+    response: &[u8],
+    credentials: &CredentialStore,
+    head_request: bool,
+) -> Option<Vec<u8>> {
     let Some(pos) = response.windows(4).position(|window| window == b"\r\n\r\n") else {
         return Some(credentials.redact_bytes(response));
     };
     let body_start = pos + 4;
     let head = String::from_utf8_lossy(&response[..pos]);
     let mut lines = head.lines();
-    let status_line = lines.next().unwrap_or("HTTP/1.1 200 OK");
+    let status_line_raw = lines.next().unwrap_or("HTTP/1.1 200 OK");
+    let status_line = credentials.redact(status_line_raw);
+    let status_code = status_line_raw
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or(0);
+    let bodyless = head_request || status_code == 204 || status_code == 304;
     let mut headers: Vec<(String, String)> = Vec::new();
     let mut chunked = false;
     let mut unsupported_transfer_encoding = false;
@@ -833,9 +914,12 @@ fn rewrite_http_response(response: &[u8], credentials: &CredentialStore) -> Opti
         let key_trim = key.trim();
         if key_trim.eq_ignore_ascii_case("content-length") {
             had_content_length = true;
+            if bodyless {
+                headers.push((key_trim.to_string(), value.trim().to_string()));
+            }
             continue;
         }
-        if key_trim.eq_ignore_ascii_case("transfer-encoding") {
+        if key_trim.eq_ignore_ascii_case("transfer-encoding") && !bodyless {
             for part in value.split(',') {
                 let part = part.trim();
                 if part.eq_ignore_ascii_case("chunked") {
@@ -846,7 +930,7 @@ fn rewrite_http_response(response: &[u8], credentials: &CredentialStore) -> Opti
             }
             continue;
         }
-        if key_trim.eq_ignore_ascii_case("content-encoding") {
+        if key_trim.eq_ignore_ascii_case("content-encoding") && !bodyless {
             let is_identity = value
                 .split(',')
                 .all(|part| part.trim().is_empty() || part.trim().eq_ignore_ascii_case("identity"));
@@ -860,13 +944,17 @@ fn rewrite_http_response(response: &[u8], credentials: &CredentialStore) -> Opti
     if unsupported_transfer_encoding && !credentials.is_empty() {
         return None;
     }
-    let raw_body = &response[body_start..];
-    let decoded = if chunked {
-        decode_chunked_body(raw_body)?
+    let body = if bodyless {
+        Vec::new()
     } else {
-        raw_body.to_vec()
+        let raw_body = &response[body_start..];
+        let decoded = if chunked {
+            decode_chunked_body(raw_body)?
+        } else {
+            raw_body.to_vec()
+        };
+        credentials.redact_bytes(&decoded)
     };
-    let body = credentials.redact_bytes(&decoded);
     let mut out = Vec::with_capacity(response.len());
     out.extend_from_slice(status_line.as_bytes());
     out.extend_from_slice(b"\r\n");
@@ -880,7 +968,7 @@ fn rewrite_http_response(response: &[u8], credentials: &CredentialStore) -> Opti
         }
         out.extend_from_slice(b"\r\n");
     }
-    if had_content_length || chunked || !body.is_empty() {
+    if !bodyless && (had_content_length || chunked || !body.is_empty()) {
         out.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
     }
     out.extend_from_slice(b"\r\n");
@@ -1046,21 +1134,90 @@ fn rewrite_request(
     bytes
 }
 
-async fn read_to_end_timeout<S: AsyncRead + Unpin>(stream: &mut S) -> Vec<u8> {
+/// Read one HTTP response with per-read idle timeouts, honouring
+/// Content-Length/chunked framing. Any timeout, oversized body, or truncated
+/// response returns `None` so the proxy fails closed instead of silently
+/// re-framing a truncated 200.
+async fn read_http_response<S: AsyncRead + Unpin>(stream: &mut S, method: &str) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     let mut chunk = [0u8; 8192];
-    let deadline = tokio::time::Instant::now() + IO_TIMEOUT;
+    let mut head_end: Option<usize> = None;
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    let mut bodyless = false;
     loop {
-        match tokio::time::timeout_at(deadline, stream.read(&mut chunk)).await {
-            Ok(Ok(0)) | Err(_) => break,
+        if let Some(end) = head_end {
+            if bodyless {
+                return Some(bytes[..end].to_vec());
+            }
+            if chunked {
+                if decode_chunked_body(&bytes[end..]).is_some() {
+                    return Some(bytes);
+                }
+            } else if let Some(length) = content_length
+                && bytes.len() >= end.saturating_add(length)
+            {
+                return Some(bytes[..end + length].to_vec());
+            }
+        }
+        match tokio::time::timeout(IO_TIMEOUT, stream.read(&mut chunk)).await {
+            Ok(Ok(0)) => {
+                let end = head_end?;
+                if bodyless {
+                    return Some(bytes[..end].to_vec());
+                }
+                if chunked {
+                    return decode_chunked_body(&bytes[end..]).map(|_| bytes);
+                }
+                if let Some(length) = content_length {
+                    if bytes.len() >= end.saturating_add(length) {
+                        return Some(bytes[..end + length].to_vec());
+                    }
+                    return None;
+                }
+                return Some(bytes);
+            }
             Ok(Ok(n)) => {
                 bytes.extend_from_slice(&chunk[..n]);
-                if bytes.len() > MAX_BODY_BYTES {
-                    break;
+                if bytes.len() > MAX_BODY_BYTES + MAX_HEAD_BYTES {
+                    return None;
+                }
+                if head_end.is_none() {
+                    if let Some(pos) = find_header_end(&bytes) {
+                        let head = String::from_utf8_lossy(&bytes[..pos - 4]).into_owned();
+                        let mut lines = head.lines();
+                        let status = lines
+                            .next()
+                            .and_then(|line| line.split_whitespace().nth(1))
+                            .and_then(|code| code.parse::<u16>().ok())
+                            .unwrap_or(0);
+                        bodyless =
+                            method.eq_ignore_ascii_case("HEAD") || status == 204 || status == 304;
+                        for line in lines {
+                            let Some((key, value)) = line.split_once(':') else {
+                                continue;
+                            };
+                            let key = key.trim();
+                            if key.eq_ignore_ascii_case("transfer-encoding") {
+                                if value
+                                    .split(',')
+                                    .any(|part| part.trim().eq_ignore_ascii_case("chunked"))
+                                {
+                                    chunked = true;
+                                }
+                            } else if key.eq_ignore_ascii_case("content-length")
+                                && content_length.is_none()
+                            {
+                                content_length = value.trim().parse::<usize>().ok();
+                            }
+                        }
+                        head_end = Some(pos);
+                    } else if bytes.len() > MAX_HEAD_BYTES {
+                        return None;
+                    }
                 }
             }
-            Ok(Err(_)) => break,
+            Ok(Err(_)) | Err(_) => return None,
         }
     }
-    bytes
 }

@@ -99,12 +99,31 @@ pub(crate) async fn run_command(
             }
         }
     }
-    let mut kill_guard = KillGuard { pid, armed: true };
-    if let Some(pid) = pid
-        && let Ok(mut pids) = tracked_pids.lock()
-    {
-        pids.push(pid);
+    struct TrackerGuard {
+        tracked: Arc<Mutex<Vec<u32>>>,
+        pid: Option<u32>,
     }
+    impl TrackerGuard {
+        fn new(tracked: Arc<Mutex<Vec<u32>>>, pid: Option<u32>) -> Self {
+            if let Some(pid) = pid
+                && let Ok(mut pids) = tracked.lock()
+            {
+                pids.push(pid);
+            }
+            Self { tracked, pid }
+        }
+    }
+    impl Drop for TrackerGuard {
+        fn drop(&mut self) {
+            if let Some(pid) = self.pid
+                && let Ok(mut pids) = self.tracked.lock()
+            {
+                pids.retain(|p| *p != pid);
+            }
+        }
+    }
+    let mut kill_guard = KillGuard { pid, armed: true };
+    let _tracked = TrackerGuard::new(Arc::clone(&tracked_pids), pid);
     let stdout = child
         .stdout
         .take()
@@ -211,11 +230,6 @@ pub(crate) async fn run_command(
         // Ensure the reader tasks are not leaked even if drain timed out.
         // (They own the pipes and terminate when the group is gone.)
         kill_group(pid);
-    }
-    if let Ok(mut pids) = tracked_pids.lock()
-        && let Some(pid) = pid
-    {
-        pids.retain(|p| *p != pid);
     }
     if let Some(error) = wait_error {
         kill_guard.armed = false;

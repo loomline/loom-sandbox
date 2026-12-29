@@ -154,13 +154,22 @@ impl AuditLog {
                 ))
             })?;
         }
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .map_err(|err| {
-                SandboxError::Execution(format!("open audit log {}: {err}", self.path.display()))
-            })?;
+        let mut options = OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        if fs::symlink_metadata(&self.path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(SandboxError::Execution(format!(
+                "refusing to append audit log through symlink {}",
+                self.path.display()
+            )));
+        }
+        let mut file = options.open(&self.path).map_err(|err| {
+            SandboxError::Execution(format!("open audit log {}: {err}", self.path.display()))
+        })?;
         writeln!(file, "{line}")
             .map_err(|err| SandboxError::Execution(format!("write audit log: {err}")))
     }
@@ -269,6 +278,32 @@ mod tests {
         }
         assert_eq!(log.read_all().unwrap().len(), 1);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_log_refuses_symlink_target() {
+        let tmp = std::env::temp_dir().join(format!(
+            "loom-sandbox-audit-symlink-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let log = AuditLog::new(&tmp, "sess-symlink");
+        std::fs::create_dir_all(log.path().parent().unwrap()).unwrap();
+        let target = tmp.join("victim.txt");
+        std::fs::write(&target, b"original").unwrap();
+        std::os::unix::fs::symlink(&target, log.path()).unwrap();
+        let err = log
+            .append(AuditRecord::denial(
+                "ignored",
+                DenyKind::Read,
+                "/secret",
+                "blocked",
+            ))
+            .unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"original");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

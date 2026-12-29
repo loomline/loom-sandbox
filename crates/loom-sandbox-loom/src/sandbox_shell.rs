@@ -152,7 +152,9 @@ impl SandboxShellBackend {
     }
 
     fn filtered_env(&self) -> BTreeMap<String, String> {
-        let host: BTreeMap<String, String> = std::env::vars().collect();
+        let host: BTreeMap<String, String> = std::env::vars_os()
+            .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+            .collect();
         self.policy_store
             .snapshot()
             .env

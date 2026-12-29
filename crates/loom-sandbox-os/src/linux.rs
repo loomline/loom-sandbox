@@ -57,21 +57,34 @@ impl BubblewrapDriver {
 
 #[cfg(target_os = "linux")]
 fn bwrap_path() -> Option<PathBuf> {
-    for trusted in ["/usr/bin/bwrap", "/bin/bwrap", "/usr/local/bin/bwrap"] {
+    // Only fixed root-owned locations; never trust PATH for the sandbox
+    // launcher, because an attacker-controlled PATH entry would run unsandboxed.
+    for trusted in [
+        "/usr/bin/bwrap",
+        "/bin/bwrap",
+        "/usr/local/bin/bwrap",
+        "/run/current-system/sw/bin/bwrap",
+    ] {
         let candidate = PathBuf::from(trusted);
-        if candidate.is_file() {
+        if is_trusted_launcher(&candidate) {
             return Some(candidate);
         }
     }
-    if let Some(path) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path) {
-            let candidate = dir.join("bwrap");
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
     None
+}
+
+#[cfg(all(unix, target_os = "linux"))]
+fn is_trusted_launcher(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    meta.is_file() && meta.uid() == 0 && (meta.mode() & 0o022) == 0
+}
+
+#[cfg(all(not(unix), target_os = "linux"))]
+fn is_trusted_launcher(path: &Path) -> bool {
+    path.is_file()
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -91,12 +104,35 @@ impl SandboxDriver for BubblewrapDriver {
                 "bubblewrap driver is only available on Linux".into(),
             ));
         }
-        if bwrap_path().is_none() {
+        let Some(bwrap) = bwrap_path() else {
             return Err(SandboxError::Unavailable(
                 "bwrap binary not found; bubblewrap driver unavailable".into(),
             ));
+        };
+        let probe = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::process::Command::new(&bwrap)
+                .arg("--unshare-user")
+                .arg("--ro-bind")
+                .arg("/")
+                .arg("/")
+                .arg("/bin/true")
+                .output(),
+        )
+        .await;
+        match probe {
+            Ok(Ok(output)) if output.status.success() => Ok(()),
+            Ok(Ok(output)) => Err(SandboxError::Unavailable(format!(
+                "bwrap cannot create a sandbox on this host: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ))),
+            Ok(Err(err)) => Err(SandboxError::Unavailable(format!(
+                "bwrap probe failed: {err}"
+            ))),
+            Err(_) => Err(SandboxError::Unavailable(
+                "bwrap probe timed out; kernel namespace support unavailable".into(),
+            )),
         }
-        Ok(())
     }
 
     async fn prepare_session(
@@ -183,8 +219,10 @@ impl SandboxDriver for BubblewrapDriver {
         let (policy, workdir, env, tracked_pids) = self.session(handle, |session| {
             let workdir = if spec.workdir.as_os_str().is_empty() {
                 session.workdir.clone()
-            } else {
+            } else if spec.workdir.is_absolute() {
                 canonicalize_with_missing(&spec.workdir)
+            } else {
+                canonicalize_with_missing(&session.workdir.join(&spec.workdir))
             };
             if !workdir.is_dir() {
                 return Err(SandboxError::execution(format!(
@@ -202,14 +240,11 @@ impl SandboxDriver for BubblewrapDriver {
                 .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
                 .collect();
             let mut env = session.policy.env.filter_env(&host_env, &spec.env);
-            if !env.contains_key("PATH") {
+            if !env.contains_key("PATH") && !session.policy.env.is_denied("PATH") {
                 env.insert(
                     "PATH".into(),
                     "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin".into(),
                 );
-            }
-            if let Ok(term) = std::env::var("TERM") {
-                env.entry("TERM".into()).or_insert(term);
             }
             Ok((
                 session.policy.clone(),

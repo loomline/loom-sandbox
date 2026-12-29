@@ -250,7 +250,11 @@ fn read_file_nofollow(backend: &SandboxFsBackend, path: &Path) -> Result<Vec<u8>
 }
 
 #[cfg(unix)]
-fn metadata_nofollow(backend: &SandboxFsBackend, path: &Path) -> Result<FsMetadata, FsError> {
+fn metadata_nofollow(
+    backend: &SandboxFsBackend,
+    path: &Path,
+    kind: DenyKind,
+) -> Result<FsMetadata, FsError> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
@@ -291,7 +295,7 @@ fn metadata_nofollow(backend: &SandboxFsBackend, path: &Path) -> Result<FsMetada
                 backend,
                 &err,
                 path,
-                DenyKind::Read,
+                kind,
                 "refusing to traverse symlink component",
             ));
         }
@@ -442,15 +446,25 @@ fn write_atomic_nofollow(
             )));
         }
     }
+    let existing_mode = if rc == 0 && (stat.st_mode & libc::S_IFMT) == libc::S_IFREG {
+        Some(stat.st_mode & 0o7777)
+    } else {
+        None
+    };
     let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
     let temp_name = format!(".loom-sandbox-tmp-{}-{id}", std::process::id());
     let temp_c = CString::new(temp_name.clone()).expect("temp name cstring");
+    let create_mode: libc::c_uint = if existing_mode.is_some() {
+        0o600
+    } else {
+        0o666
+    };
     let fd_rc = unsafe {
         libc::openat(
             parent_fd,
             temp_c.as_ptr(),
             libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o600 as libc::c_uint,
+            create_mode,
         )
     };
     if fd_rc < 0 {
@@ -464,6 +478,11 @@ fn write_atomic_nofollow(
     let write_result = (|| -> std::io::Result<()> {
         let mut file = unsafe { std::fs::File::from_raw_fd(temp_fd) };
         file.write_all(bytes)?;
+        if let Some(mode) = existing_mode
+            && unsafe { libc::fchmod(file.as_raw_fd(), mode as libc::mode_t) } != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
         file.sync_all()?;
         Ok(())
     })();
@@ -509,7 +528,7 @@ impl FsBackend for SandboxFsBackend {
         tokio::task::spawn_blocking(move || {
             #[cfg(unix)]
             {
-                metadata_nofollow(&backend, &prepared)
+                metadata_nofollow(&backend, &prepared, DenyKind::Read)
             }
             #[cfg(not(unix))]
             {
@@ -622,16 +641,42 @@ impl FsBackend for SandboxFsBackend {
             Ok(path) => path,
             Err((kind, target, hint)) => return Err(self.deny(kind, &target, hint)),
         };
-        if let Ok(meta) = std::fs::symlink_metadata(&prepared)
-            && meta.file_type().is_symlink()
-        {
-            return Err(self.deny(
-                DenyKind::Write,
-                &prepared,
-                "refusing to write through symlink target",
-            ));
-        }
-        Ok(())
+        let backend = self.clone();
+        tokio::task::spawn_blocking(move || {
+            #[cfg(unix)]
+            {
+                match metadata_nofollow(&backend, &prepared, DenyKind::Write) {
+                    Ok(meta) if meta.is_symlink => Err(backend.deny(
+                        DenyKind::Write,
+                        &prepared,
+                        "refusing to write through symlink target",
+                    )),
+                    Ok(_) => Ok(()),
+                    Err(err)
+                        if err.kind == loom_core::ErrorKind::ToolError
+                            && err.message.contains("path not found") =>
+                    {
+                        Ok(())
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                if std::fs::symlink_metadata(&prepared)
+                    .is_ok_and(|meta| meta.file_type().is_symlink())
+                {
+                    return Err(backend.deny(
+                        DenyKind::Write,
+                        &prepared,
+                        "refusing to write through symlink target",
+                    ));
+                }
+                Ok(())
+            }
+        })
+        .await
+        .map_err(|err| FsError::tool_error(format!("verify task failed: {err}")))?
     }
 
     async fn verify_read_target(
@@ -644,9 +689,43 @@ impl FsBackend for SandboxFsBackend {
         if cancel.is_cancelled() {
             return Err(FsError::cancelled("read cancelled"));
         }
-        match self.path_policy.path_policy().check_read(path) {
-            Ok(_) => Ok(()),
-            Err((kind, target, hint)) => Err(self.deny(kind, &target, hint)),
-        }
+        let prepared = match self.path_policy.path_policy().check_read(path) {
+            Ok(path) => path,
+            Err((kind, target, hint)) => return Err(self.deny(kind, &target, hint)),
+        };
+        let backend = self.clone();
+        tokio::task::spawn_blocking(move || {
+            #[cfg(unix)]
+            {
+                match metadata_nofollow(&backend, &prepared, DenyKind::Read) {
+                    Ok(meta) if meta.is_symlink => {
+                        Err(backend.deny(DenyKind::Read, &prepared, "refusing to read symlink"))
+                    }
+                    Ok(_) => Ok(()),
+                    Err(err)
+                        if err.kind == loom_core::ErrorKind::ToolError
+                            && err.message.contains("path not found") =>
+                    {
+                        Ok(())
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                if std::fs::symlink_metadata(&prepared)
+                    .is_ok_and(|meta| meta.file_type().is_symlink())
+                {
+                    return Err(backend.deny(
+                        DenyKind::Read,
+                        &prepared,
+                        "refusing to read symlink",
+                    ));
+                }
+                Ok(())
+            }
+        })
+        .await
+        .map_err(|err| FsError::tool_error(format!("verify task failed: {err}")))?
     }
 }

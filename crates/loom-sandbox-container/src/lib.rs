@@ -123,6 +123,40 @@ fn path_contains_git_or_loom(path: &Path) -> bool {
     })
 }
 
+fn find_nested_protected_dirs(root: &Path) -> Vec<PathBuf> {
+    fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+        if depth > 64 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let path = entry.path();
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if name == ".git" || name == ".loom" {
+                if depth > 0
+                    && let Ok(relative) = path.strip_prefix(root)
+                {
+                    out.push(relative.to_path_buf());
+                }
+                continue;
+            }
+            if file_type.is_dir() && !file_type.is_symlink() {
+                walk(root, &path, depth + 1, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, 0, &mut out);
+    out.sort();
+    out
+}
+
 fn safe_apply_host_path(policy: &SandboxPolicy, relative: &Path) -> Result<PathBuf, SandboxError> {
     if relative.components().any(|component| {
         matches!(
@@ -649,7 +683,7 @@ impl SandboxDriver for DockerDriver {
             guard.remove(session_id)
         };
         if let Some(previous) = previous {
-            self.cleanup_session(previous).await;
+            self.cleanup_session(previous).await?;
         }
         if policy.mode == SandboxMode::DangerFullAccess {
             let mut canonical_policy = policy.clone();
@@ -689,6 +723,7 @@ impl SandboxDriver for DockerDriver {
             )));
         }
         let _ = cleanup_orphaned_dirs(&self.state_dir);
+        self.cleanup_orphaned_containers().await;
         let mut canonical_policy = policy.clone();
         canonical_policy.workspace_root = host_workspace.clone();
         canonical_policy.extra_read_paths = policy
@@ -843,6 +878,7 @@ impl SandboxDriver for DockerDriver {
                 .iter()
                 .any(|masked| dest == masked || dest.starts_with(&format!("{masked}/")))
         };
+        let mut write_masked_dests: Vec<String> = Vec::new();
         for denied in &canonical_policy.deny_write_paths {
             let raw = denied.to_string_lossy();
             if raw.ends_with('*') {
@@ -862,6 +898,7 @@ impl SandboxDriver for DockerDriver {
                                 continue;
                             }
                             push_bind(&mut mounts, &entry, &dest, true);
+                            write_masked_dests.push(dest);
                         }
                     }
                 } else {
@@ -872,6 +909,7 @@ impl SandboxDriver for DockerDriver {
                             && source.exists()
                         {
                             push_bind(&mut mounts, &source, &dest, true);
+                            write_masked_dests.push(dest);
                         }
                     }
                 }
@@ -887,6 +925,30 @@ impl SandboxDriver for DockerDriver {
                     let mask = create_mask(&state_root, &mut mask_counter, true)?;
                     push_bind(&mut mounts, &mask, &dest, true);
                 }
+                write_masked_dests.push(dest);
+            }
+        }
+
+        // Protect nested repositories/workflow directories as well as the
+        // workspace-root `.git`/`.loom` entries covered by the default policy.
+        if matches!(canonical_policy.mount_mode, WorkspaceMountMode::BindMount) {
+            for relative in find_nested_protected_dirs(&effective_root) {
+                let dest = dest_for_relative(&relative);
+                if dest_read_masked(&dest)
+                    || write_masked_dests.iter().any(|existing| existing == &dest)
+                {
+                    continue;
+                }
+                let source = effective_root.join(&relative);
+                if std::fs::symlink_metadata(&source)
+                    .is_ok_and(|meta| meta.file_type().is_symlink())
+                {
+                    let mask = create_mask(&state_root, &mut mask_counter, true)?;
+                    push_bind(&mut mounts, &mask, &dest, true);
+                } else {
+                    push_bind(&mut mounts, &source, &dest, true);
+                }
+                write_masked_dests.push(dest);
             }
         }
 
@@ -895,6 +957,10 @@ impl SandboxDriver for DockerDriver {
             "-d".to_string(),
             "--name".to_string(),
             container.clone(),
+            "--label".to_string(),
+            "loom-sandbox.managed=true".to_string(),
+            "--label".to_string(),
+            format!("loom-sandbox.owner-pid={}", std::process::id()),
             "--cap-drop=ALL".to_string(),
             "--security-opt=no-new-privileges".to_string(),
             "--read-only".to_string(),
@@ -998,14 +1064,21 @@ impl SandboxDriver for DockerDriver {
             .collect();
         let env = policy.env.filter_env(&host_env, &spec.env);
         let mut cmd = Command::new(&self.docker_bin);
+        let mut pidfile = String::new();
         if let Some(container) = &container {
+            let cmd_id = NEXT_CONTAINER_ID.fetch_add(1, Ordering::Relaxed);
+            pidfile = format!("/tmp/loom-sandbox-cmd-{}-{cmd_id}.pid", std::process::id());
+            let wrapper = "if command -v setsid >/dev/null 2>&1; then exec setsid /bin/sh -c 'echo $$ > \"$1\"; exec /bin/bash -c \"$2\"' sh \"$1\" \"$2\"; else echo $$ > \"$1\"; exec /bin/bash -c \"$2\"; fi";
             cmd.arg("exec").arg("-i").arg("-w").arg(&workdir);
             for (key, value) in &env {
                 cmd.arg("-e").arg(format!("{key}={value}"));
             }
             cmd.arg(container)
-                .arg("/bin/bash")
+                .arg("/bin/sh")
                 .arg("-c")
+                .arg(wrapper)
+                .arg("sh")
+                .arg(&pidfile)
                 .arg(&spec.command);
         } else {
             cmd = Command::new("/bin/bash");
@@ -1057,10 +1130,16 @@ impl SandboxDriver for DockerDriver {
                 _ = &mut cancel_fut, if !outcome.cancelled && !outcome.timed_out => {
                     outcome.cancelled = true;
                     kill_process_group(pid);
+                    if let Some(container) = &container {
+                        self.kill_container_command(container, &pidfile).await;
+                    }
                 }
                 _ = &mut timeout_fut, if !outcome.timed_out && !outcome.cancelled => {
                     outcome.timed_out = true;
                     kill_process_group(pid);
+                    if let Some(container) = &container {
+                        self.kill_container_command(container, &pidfile).await;
+                    }
                 }
                 read = async {
                     match stdout.as_mut() {
@@ -1112,6 +1191,51 @@ impl SandboxDriver for DockerDriver {
                 }
             }
         };
+        // Drain any bytes left in the pipes after child exit before returning.
+        let drain_deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+        while !stdout_done || !stderr_done {
+            tokio::select! {
+                _ = tokio::time::sleep_until(drain_deadline) => break,
+                read = async {
+                    match stdout.as_mut() {
+                        Some(reader) => reader.read(&mut tmp_out).await,
+                        None => Ok(0),
+                    }
+                }, if !stdout_done => {
+                    match read {
+                        Ok(0) | Err(_) => stdout_done = true,
+                        Ok(n) => deliver_docker_output(
+                            false,
+                            &tmp_out[..n],
+                            &mut out_buf,
+                            &mut err_buf,
+                            &mut emitted,
+                            output_limit,
+                            on_output,
+                        ),
+                    }
+                }
+                read = async {
+                    match stderr.as_mut() {
+                        Some(reader) => reader.read(&mut tmp_err).await,
+                        None => Ok(0),
+                    }
+                }, if !stderr_done => {
+                    match read {
+                        Ok(0) | Err(_) => stderr_done = true,
+                        Ok(n) => deliver_docker_output(
+                            true,
+                            &tmp_err[..n],
+                            &mut out_buf,
+                            &mut err_buf,
+                            &mut emitted,
+                            output_limit,
+                            on_output,
+                        ),
+                    }
+                }
+            }
+        }
         kill_process_group(pid);
         if let Ok(mut pids) = tracked_pids.lock()
             && let Some(pid) = pid
@@ -1158,7 +1282,7 @@ impl SandboxDriver for DockerDriver {
             return std::fs::read(&path)
                 .map_err(|err| SandboxError::execution(format!("read {}: {err}", path.display())));
         }
-        let script = "if [ -L \"$1\" ]; then exit 42; fi; exec /bin/cat -- \"$1\"";
+        let script = r#"p="$1"; case "$p" in /*) ;; *) exit 43;; esac; rest="${p#/}"; cur=""; while [ -n "$rest" ]; do case "$rest" in */*) part="${rest%%/*}"; rest="${rest#*/}";; *) part="$rest"; rest="";; esac; [ -n "$part" ] || continue; cur="$cur/$part"; if [ -L "$cur" ]; then exit 42; fi; done; exec /bin/cat -- "$p""#;
         let output = self
             .container_output(
                 &container,
@@ -1225,7 +1349,7 @@ impl SandboxDriver for DockerDriver {
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| CONTAINER_WORKSPACE.to_string());
         let temp = format!("{cpath}.loom-tmp-{}", std::process::id());
-        let script = "if [ -L \"$3\" ] || [ -d \"$3\" ]; then exit 42; fi; mkdir -p -- \"$1\" || exit 1; tmp=$(mktemp \"$3.loom-tmp-XXXXXX\") || exit 1; trap 'rm -f -- \"$tmp\"' EXIT; cat > \"$tmp\" || exit 1; mv -f -- \"$tmp\" \"$3\" || exit 1; trap - EXIT";
+        let script = r#"p="$3"; case "$p" in /*) ;; *) exit 43;; esac; rest="${p#/}"; cur=""; while [ -n "$rest" ]; do case "$rest" in */*) part="${rest%%/*}"; rest="${rest#*/}";; *) part="$rest"; rest="";; esac; [ -n "$part" ] || continue; cur="$cur/$part"; if [ -L "$cur" ]; then exit 42; fi; done; [ -d "$p" ] && exit 42; mkdir -p -- "$1" || exit 1; tmp=$(mktemp "$3.loom-tmp-XXXXXX") || exit 1; trap 'rm -f -- "$tmp"' EXIT; cat > "$tmp" || exit 1; mv -f -- "$tmp" "$3" || exit 1; trap - EXIT"#;
         let mut child = Command::new(&self.docker_bin)
             .arg("exec")
             .arg("-i")
@@ -1302,7 +1426,7 @@ impl SandboxDriver for DockerDriver {
                 is_symlink: meta.file_type().is_symlink(),
             });
         }
-        let script = "if [ -L \"$1\" ]; then echo symlink; elif [ -d \"$1\" ]; then echo dir; elif [ -f \"$1\" ]; then wc -c < \"$1\"; else exit 44; fi";
+        let script = r#"p="$1"; case "$p" in /*) ;; *) exit 43;; esac; last="${p##*/}"; parent="${p%/*}"; rest="${parent#/}"; cur=""; while [ -n "$rest" ]; do case "$rest" in */*) part="${rest%%/*}"; rest="${rest#*/}";; *) part="$rest"; rest="";; esac; [ -n "$part" ] || continue; cur="$cur/$part"; if [ -L "$cur" ]; then exit 42; fi; done; if [ -L "$p" ]; then echo symlink; elif [ -d "$p" ]; then echo dir; elif [ -f "$p" ]; then wc -c < "$p"; else exit 44; fi"#;
         let output = self
             .container_output(
                 &container,
@@ -1315,6 +1439,19 @@ impl SandboxDriver for DockerDriver {
                 ],
             )
             .await?;
+        if output.status.code() == Some(42) {
+            return Err(SandboxError::denied(
+                loom_sandbox_core::DenyKind::Read,
+                path.display().to_string(),
+                "refusing to traverse symlink inside container",
+            ));
+        }
+        if output.status.code() == Some(44) {
+            return Err(SandboxError::execution(format!(
+                "path not found: {}",
+                path.display()
+            )));
+        }
         if !output.status.success() {
             return Err(SandboxError::execution(format!(
                 "container metadata failed: {}",
@@ -1701,32 +1838,95 @@ impl SandboxDriver for DockerDriver {
             guard.remove(&handle.session_id)
         };
         if let Some(session) = session {
-            self.cleanup_session(session).await;
+            self.cleanup_session(session).await?;
         }
         Ok(())
     }
 }
 
 impl DockerDriver {
-    async fn cleanup_session(&self, session: DockerSession) {
+    async fn kill_container_command(&self, container: &str, pidfile: &str) {
+        let script = "p=$(cat \"$1\" 2>/dev/null) || exit 0; kill -KILL -\"$p\" 2>/dev/null; kill -KILL \"$p\" 2>/dev/null; rm -f \"$1\"";
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            self.container_output(
+                container,
+                &[
+                    "/bin/sh".to_string(),
+                    "-c".to_string(),
+                    script.to_string(),
+                    "sh".to_string(),
+                    pidfile.to_string(),
+                ],
+            ),
+        )
+        .await;
+    }
+
+    async fn cleanup_orphaned_containers(&self) {
+        let output = match self
+            .docker_output(&[
+                "ps".to_string(),
+                "-a".to_string(),
+                "--filter".to_string(),
+                "label=loom-sandbox.managed=true".to_string(),
+                "--format".to_string(),
+                "{{.ID}} {{.Label \"loom-sandbox.owner-pid\"}}".to_string(),
+            ])
+            .await
+        {
+            Ok(output) if output.status.success() => output,
+            _ => return,
+        };
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let mut parts = line.split_whitespace();
+            let (Some(id), Some(pid)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            let Ok(pid) = pid.parse::<u32>() else {
+                continue;
+            };
+            if !loom_sandbox_core::orphan::pid_alive(pid) {
+                let _ = self
+                    .docker_output(&["rm".to_string(), "-f".to_string(), id.to_string()])
+                    .await;
+            }
+        }
+    }
+
+    async fn cleanup_session(&self, session: DockerSession) -> Result<(), SandboxError> {
+        let mut result = Ok(());
         if !session.container.is_empty() {
-            let _ = self
+            match self
                 .docker_output(&["rm".to_string(), "-f".to_string(), session.container])
-                .await;
+                .await
+            {
+                Ok(output) if output.status.success() => {}
+                Ok(output) => {
+                    result = Err(SandboxError::execution(format!(
+                        "docker rm failed: {}",
+                        String::from_utf8_lossy(&output.stderr).trim()
+                    )));
+                }
+                Err(err) => result = Err(err),
+            }
         }
         if let Ok(mut pids) = session.tracked_pids.lock() {
             for pid in pids.drain(..) {
                 kill_process_group(Some(pid));
             }
         }
-        if !session.state_root.as_os_str().is_empty() {
-            let _ = std::fs::remove_dir_all(&session.state_root);
+        if result.is_ok() {
+            if !session.state_root.as_os_str().is_empty() {
+                let _ = std::fs::remove_dir_all(&session.state_root);
+            }
+            if let Some(dir) = session.isolated_dir
+                && !dir.starts_with(&session.state_root)
+            {
+                let _ = std::fs::remove_dir_all(dir);
+            }
         }
-        if let Some(dir) = session.isolated_dir
-            && !dir.starts_with(&session.state_root)
-        {
-            let _ = std::fs::remove_dir_all(dir);
-        }
+        result
     }
 }
 
@@ -1839,6 +2039,20 @@ mod tests {
     }
 
     #[test]
+    fn finds_nested_git_and_loom_directories_only() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join(".git")).unwrap();
+        std::fs::create_dir_all(ws.path().join("sub/.git")).unwrap();
+        std::fs::create_dir_all(ws.path().join("other/.loom")).unwrap();
+        std::fs::create_dir_all(ws.path().join("src")).unwrap();
+        let nested = find_nested_protected_dirs(ws.path());
+        assert_eq!(
+            nested,
+            vec![PathBuf::from("other/.loom"), PathBuf::from("sub/.git")]
+        );
+    }
+
+    #[test]
     fn container_paths_map_back_to_host_workspace() {
         let policy = SandboxPolicy::workspace_default("/tmp/ws");
         assert_eq!(
@@ -1898,7 +2112,8 @@ async fn docker_prepare_hardens_container_and_rejects_duplicate_sessions() {
     let bin = fake_docker(&log);
     let ws = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(ws.path().join(".git")).unwrap();
-    std::fs::create_dir_all(ws.path().join("sub")).unwrap();
+    std::fs::create_dir_all(ws.path().join("sub/.git/hooks")).unwrap();
+    std::fs::create_dir_all(ws.path().join("sub/.loom")).unwrap();
     std::fs::write(ws.path().join(".env.local"), b"secret").unwrap();
     std::fs::write(ws.path().join("sub/.env.prod"), b"secret").unwrap();
     let nested_env = std::fs::canonicalize(ws.path().join("sub/.env.prod")).unwrap();
@@ -1925,6 +2140,19 @@ async fn docker_prepare_hardens_container_and_rejects_duplicate_sessions() {
             nested_env.display()
         )),
         "nested .env must be masked read-only: {first}"
+    );
+    let nested_git = std::fs::canonicalize(ws.path().join("sub/.git")).unwrap();
+    assert!(
+        first.contains(&format!("{}:/workspace/sub/.git:ro", nested_git.display())),
+        "nested .git must be masked read-only: {first}"
+    );
+    let nested_loom = std::fs::canonicalize(ws.path().join("sub/.loom")).unwrap();
+    assert!(
+        first.contains(&format!(
+            "{}:/workspace/sub/.loom:ro",
+            nested_loom.display()
+        )),
+        "nested .loom must be masked read-only: {first}"
     );
 
     let _second = driver.prepare_session("dup", &policy).await.unwrap();

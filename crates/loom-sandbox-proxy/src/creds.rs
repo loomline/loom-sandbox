@@ -2,6 +2,7 @@
 //! credentials held only in proxy memory.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use loom_sandbox_core::CredentialBinding;
@@ -9,7 +10,7 @@ use loom_sandbox_core::CredentialBinding;
 static NEXT_PLACEHOLDER: AtomicU64 = AtomicU64::new(0);
 
 /// One active credential known only to the host proxy.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ActiveCredential {
     pub env_var: String,
     pub placeholder: String,
@@ -17,11 +18,30 @@ pub struct ActiveCredential {
     pub allowed_hosts: Vec<String>,
 }
 
+impl fmt::Debug for ActiveCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ActiveCredential")
+            .field("env_var", &self.env_var)
+            .field("placeholder", &self.placeholder)
+            .field("real_value", &"[REDACTED]")
+            .field("allowed_hosts", &self.allowed_hosts)
+            .finish()
+    }
+}
+
 /// In-memory credential store (real secrets never leave the host process
 /// except substituted into requests for allowlisted hosts).
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone)]
 pub struct CredentialStore {
     credentials: Vec<ActiveCredential>,
+}
+
+impl fmt::Debug for CredentialStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CredentialStore")
+            .field("credentials", &self.credentials)
+            .finish()
+    }
 }
 
 impl CredentialStore {
@@ -48,10 +68,7 @@ impl CredentialStore {
                 continue;
             }
             let placeholder = if binding.placeholder.is_empty() {
-                format!(
-                    "loom_vault_placeholder_{}",
-                    NEXT_PLACEHOLDER.fetch_add(1, Ordering::Relaxed)
-                )
+                format!("loom_vault_placeholder_{}", random_token())
             } else {
                 binding.placeholder.clone()
             };
@@ -91,19 +108,21 @@ impl CredentialStore {
     }
 
     /// Byte-preserving placeholder substitution for HTTP bodies that may be binary.
+    /// Substitution is single-pass and longest-placeholder-first so overlapping
+    /// placeholders or placeholder-like secret values can never be re-scanned.
     pub fn inject_bytes(&self, host: &str, bytes: &[u8]) -> Vec<u8> {
-        let mut out = bytes.to_vec();
-        for credential in &self.credentials {
-            if !host_allowed(host, &credential.allowed_hosts) {
-                continue;
-            }
-            out = replace_all_bytes(
-                &out,
-                credential.placeholder.as_bytes(),
-                credential.real_value.as_bytes(),
-            );
-        }
-        out
+        let pairs: Vec<(&[u8], &[u8])> = self
+            .credentials
+            .iter()
+            .filter(|credential| host_allowed(host, &credential.allowed_hosts))
+            .map(|credential| {
+                (
+                    credential.placeholder.as_bytes(),
+                    credential.real_value.as_bytes(),
+                )
+            })
+            .collect();
+        replace_all_single_pass(bytes, &pairs)
     }
 
     /// Redact any real credential values from a response destined for the sandbox.
@@ -112,18 +131,16 @@ impl CredentialStore {
     }
 
     /// Byte-preserving redaction for responses that may contain binary payloads.
+    /// Single-pass replacement prevents a short secret from mutating the
+    /// inserted `[REDACTED]` marker or overlapping longer secrets.
     pub fn redact_bytes(&self, bytes: &[u8]) -> Vec<u8> {
-        let mut secrets: Vec<&ActiveCredential> = self
+        let pairs: Vec<(&[u8], &[u8])> = self
             .credentials
             .iter()
             .filter(|credential| !credential.real_value.is_empty())
+            .map(|credential| (credential.real_value.as_bytes(), b"[REDACTED]".as_slice()))
             .collect();
-        secrets.sort_by_key(|credential| std::cmp::Reverse(credential.real_value.len()));
-        let mut out = bytes.to_vec();
-        for credential in secrets {
-            out = replace_all_bytes(&out, credential.real_value.as_bytes(), b"[REDACTED]");
-        }
-        out
+        replace_all_single_pass(bytes, &pairs)
     }
 
     /// Environment variables to inject into the sandbox process: placeholders
@@ -136,20 +153,54 @@ impl CredentialStore {
     }
 }
 
-fn replace_all_bytes(input: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
-    if needle.is_empty() {
-        return input.to_vec();
-    }
+fn replace_all_single_pass(input: &[u8], pairs: &[(&[u8], &[u8])]) -> Vec<u8> {
+    let mut ordered: Vec<(&[u8], &[u8])> = pairs
+        .iter()
+        .copied()
+        .filter(|(needle, _)| !needle.is_empty())
+        .collect();
+    ordered.sort_by_key(|(needle, _)| std::cmp::Reverse(needle.len()));
     let mut out = Vec::with_capacity(input.len());
     let mut index = 0;
     while index < input.len() {
-        if input[index..].starts_with(needle) {
+        let mut matched = None;
+        for (needle, replacement) in &ordered {
+            if input[index..].starts_with(needle) {
+                matched = Some((needle.len(), *replacement));
+                break;
+            }
+        }
+        if let Some((len, replacement)) = matched {
             out.extend_from_slice(replacement);
-            index += needle.len();
+            index += len;
         } else {
             out.push(input[index]);
             index += 1;
         }
+    }
+    out
+}
+
+fn random_token() -> String {
+    let counter = NEXT_PLACEHOLDER.fetch_add(1, Ordering::Relaxed);
+    let mut bytes = [0u8; 16];
+    let mut filled = false;
+    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        filled = file.read_exact(&mut bytes).is_ok();
+    }
+    if !filled {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seed = nanos ^ ((std::process::id() as u128) << 64) ^ counter as u128;
+        bytes.copy_from_slice(&seed.to_le_bytes());
+    }
+    let mut out = String::with_capacity(32);
+    for byte in bytes {
+        use std::fmt::Write;
+        let _ = write!(out, "{byte:02x}");
     }
     out
 }

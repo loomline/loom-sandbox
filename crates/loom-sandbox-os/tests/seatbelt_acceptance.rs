@@ -366,3 +366,37 @@ async fn native_driver_forwards_session_network_allowlist() {
     assert!(out.stdout.contains("native-ok"), "{}", out.stdout);
     driver.destroy(&handle).await.unwrap();
 }
+
+#[tokio::test]
+async fn seatbelt_resolves_relative_workdir_inside_session_workspace() {
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(ws.path().join("sub")).unwrap();
+    let driver = SeatbeltDriver::new();
+    let handle = driver
+        .prepare_session(
+            "seatbelt-relative-workdir",
+            &SandboxPolicy::workspace_default(ws.path()),
+        )
+        .await
+        .unwrap();
+    let mut sink = |_event| {};
+    let out = driver
+        .exec(
+            &handle,
+            ExecSpec {
+                command: "pwd".into(),
+                workdir: PathBuf::from("sub"),
+                env: BTreeMap::new(),
+                timeout: Some(Duration::from_secs(5)),
+            },
+            CancellationToken::new(),
+            &mut sink,
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.exit_code, Some(0), "{}{}", out.stdout, out.stderr);
+    let printed = std::fs::canonicalize(out.stdout.trim()).unwrap();
+    let expected = std::fs::canonicalize(ws.path().join("sub")).unwrap();
+    assert_eq!(printed, expected);
+    driver.destroy(&handle).await.unwrap();
+}

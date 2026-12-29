@@ -516,6 +516,14 @@ async fn mode_switch_restores_default_denies_and_network_allowlist() {
         .execute("mode ws --confirm")
         .await
         .unwrap();
+    assert!(
+        matches!(
+            session.policy().network,
+            loom_sandbox_core::NetworkPolicy::Deny
+        ),
+        "leaving host-direct mode must restore fail-closed networking: {:?}",
+        session.policy().network
+    );
     let config = session.base_tools_config();
     let file_backend = config.file_backend.clone().unwrap();
     let err = file_backend
@@ -583,5 +591,46 @@ async fn mode_switch_restores_default_denies_and_network_allowlist() {
         )
         .await;
     assert!(err.is_ok(), "{err:?}");
+    session.destroy().await.unwrap();
+}
+
+#[tokio::test]
+async fn mode_off_cycle_restores_network_allowlist() {
+    let ws = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let driver = Arc::new(MockDriver::new());
+    let session = SandboxSession::start(
+        driver.clone(),
+        SandboxPolicy::workspace_default(ws.path()),
+        state.path(),
+        "mode-cycle",
+    )
+    .await
+    .unwrap();
+    session
+        .control()
+        .execute("net allow example.com")
+        .await
+        .unwrap();
+    let original = session.policy().network.clone();
+    session
+        .control()
+        .execute("mode off --confirm")
+        .await
+        .unwrap();
+    assert!(matches!(
+        session.policy().network,
+        loom_sandbox_core::NetworkPolicy::Allow
+    ));
+    session
+        .control()
+        .execute("mode ws --confirm")
+        .await
+        .unwrap();
+    assert_eq!(session.policy().network, original);
+    assert_eq!(
+        driver.network_allowlist("mode-cycle"),
+        vec!["example.com".to_string()]
+    );
     session.destroy().await.unwrap();
 }

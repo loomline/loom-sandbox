@@ -16,6 +16,8 @@ use loom_sandbox_core::{
 use crate::path_policy::SharedPolicy;
 use crate::stats::SandboxStats;
 
+type DangerSavedPolicy = (Vec<String>, Vec<String>, NetworkPolicy);
+
 const SANDBOX_COMMAND_DESCRIPTION: &str =
     "Inspect and control the sandbox session (status, mode, strict, net, audit, diff, apply)";
 
@@ -28,7 +30,7 @@ pub struct SandboxControl {
     audit: Arc<AuditLog>,
     domains: Mutex<BTreeSet<String>>,
     confirmation: Option<Arc<dyn UserInputBroker>>,
-    env_before_danger: Mutex<Option<(Vec<String>, Vec<String>)>>,
+    env_before_danger: Mutex<Option<DangerSavedPolicy>>,
     strict: Arc<AtomicBool>,
 }
 
@@ -259,7 +261,7 @@ impl SandboxControl {
 
     async fn sync_network_allowlist(&self) -> Result<(), LoomError> {
         let policy = self.policy.snapshot();
-        if matches!(policy.network, NetworkPolicy::Deny) {
+        if !matches!(policy.network, NetworkPolicy::Allowlist { .. }) {
             let mut next = policy.clone();
             next.network = NetworkPolicy::Allowlist {
                 domains: Vec::new(),
@@ -479,7 +481,7 @@ impl SandboxControl {
 fn normalize_mode_policy(
     policy: &SandboxPolicy,
     mode: SandboxMode,
-    env_before_danger: &Mutex<Option<(Vec<String>, Vec<String>)>>,
+    env_before_danger: &Mutex<Option<DangerSavedPolicy>>,
 ) -> SandboxPolicy {
     let mut next = policy.clone();
     next.mode = mode;
@@ -490,26 +492,33 @@ fn normalize_mode_policy(
             *saved = Some((
                 policy.env.allow_vars.clone(),
                 policy.env.deny_patterns.clone(),
+                policy.network.clone(),
             ));
         }
         next.deny_read_paths.clear();
         next.deny_write_paths.clear();
-        // Host-direct mode must not silently scrub the real host environment.
+        // Host-direct mode must not silently scrub the real host environment
+        // or enforce a sandboxed network policy the host process can ignore.
         next.env.allow_vars = vec!["*".to_string()];
         next.env.deny_patterns.clear();
+        next.network = NetworkPolicy::Allow;
     } else {
         if policy.mode == SandboxMode::DangerFullAccess {
             let saved = env_before_danger
                 .lock()
                 .unwrap_or_else(|err| err.into_inner())
                 .take();
-            if let Some((allow_vars, deny_patterns)) = saved {
+            if let Some((allow_vars, deny_patterns, network)) = saved {
                 next.env.allow_vars = allow_vars;
                 next.env.deny_patterns = deny_patterns;
+                next.network = network;
             } else {
                 let defaults = EnvPolicy::default();
                 next.env.allow_vars = defaults.allow_vars;
                 next.env.deny_patterns = defaults.deny_patterns;
+                // Re-entering the sandbox must never inherit the open host
+                // network policy from DangerFullAccess.
+                next.network = NetworkPolicy::Deny;
             }
         }
         let defaults = SandboxPolicy::workspace_default(&next.workspace_root);

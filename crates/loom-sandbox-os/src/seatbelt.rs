@@ -97,19 +97,30 @@ impl SeatbeltDriver {
 
 #[cfg(target_os = "macos")]
 fn sandbox_exec_path() -> Option<PathBuf> {
-    let default = PathBuf::from("/usr/bin/sandbox-exec");
-    if default.is_file() {
-        return Some(default);
-    }
-    if let Some(path) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path) {
-            let candidate = dir.join("sandbox-exec");
-            if candidate.is_file() {
-                return Some(candidate);
-            }
+    // Never discover the security boundary launcher through a
+    // process-controlled PATH: only fixed, root-owned system locations are
+    // trusted, otherwise we fail closed.
+    for candidate in ["/usr/bin/sandbox-exec", "/bin/sandbox-exec"] {
+        let path = PathBuf::from(candidate);
+        if is_trusted_launcher(&path) {
+            return Some(path);
         }
     }
     None
+}
+
+#[cfg(unix)]
+fn is_trusted_launcher(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    meta.is_file() && meta.uid() == 0 && (meta.mode() & 0o022) == 0
+}
+
+#[cfg(not(unix))]
+fn is_trusted_launcher(path: &Path) -> bool {
+    path.is_file()
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -157,6 +168,19 @@ impl SandboxDriver for SeatbeltDriver {
             )));
         }
         let canonical_policy = canonicalize_policy(policy);
+        // Tear down any previous session for this id before allocating a proxy
+        // CA directory, otherwise cleanup of the old session would delete the
+        // newly written session CA bundle.
+        let mut previous_session = {
+            let mut guard = self
+                .sessions
+                .lock()
+                .map_err(|_| SandboxError::execution("seatbelt session lock poisoned"))?;
+            guard.remove(session_id)
+        };
+        if let Some(previous) = previous_session.take() {
+            cleanup_seatbelt_session(previous);
+        }
         let mut proxy: Option<ProxyHandle> = None;
         let mut extra_env = BTreeMap::new();
         if let NetworkPolicy::Allowlist { .. } = &canonical_policy.network {
@@ -199,16 +223,6 @@ impl SandboxDriver for SeatbeltDriver {
         let _ = cleanup_orphaned_dirs_with_name_fallback(&base_dir);
         if let Some(state_dir) = &self.state_dir {
             let _ = cleanup_orphaned_dirs(&state_dir.join("sandbox"));
-        }
-        let mut previous_session = {
-            let mut guard = self
-                .sessions
-                .lock()
-                .map_err(|_| SandboxError::execution("seatbelt session lock poisoned"))?;
-            guard.remove(session_id)
-        };
-        if let Some(previous) = previous_session.take() {
-            cleanup_seatbelt_session(previous);
         }
         let id = NEXT_OS_SESSION.fetch_add(1, Ordering::Relaxed);
         let safe_session: String = session_id
@@ -265,8 +279,10 @@ impl SandboxDriver for SeatbeltDriver {
             self.session(handle, |session| {
                 let workdir = if spec.workdir.as_os_str().is_empty() {
                     session.workdir.clone()
-                } else {
+                } else if spec.workdir.is_absolute() {
                     canonicalize_with_missing(&spec.workdir)
+                } else {
+                    canonicalize_with_missing(&session.workdir.join(&spec.workdir))
                 };
                 if !workdir.is_dir() {
                     return Err(SandboxError::execution(format!(
@@ -385,14 +401,11 @@ fn policy_env(
     host_env: &BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
     let mut env = policy.env.filter_env(host_env, spec_env);
-    if !env.contains_key("PATH") {
+    if !env.contains_key("PATH") && !policy.env.is_denied("PATH") {
         env.insert(
             "PATH".into(),
             "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin".into(),
         );
-    }
-    if let Ok(term) = std::env::var("TERM") {
-        env.entry("TERM".into()).or_insert(term);
     }
     env
 }
@@ -502,9 +515,9 @@ pub fn build_seatbelt_profile_with_read_paths(
     let mut out = String::new();
     out.push_str("(version 1)\n");
     out.push_str("(deny default)\n");
-    out.push_str("(allow process*)\n");
+    out.push_str("(allow process-fork)\n");
+    out.push_str("(allow process-exec)\n");
     out.push_str("(allow sysctl-read)\n");
-    out.push_str("(allow mach-lookup)\n");
     out.push_str("(allow file-read-metadata)\n");
     // System runtime paths required to launch shells, dyld, and standard tools.
     out.push_str("(allow file-read* (literal \"/\")");

@@ -59,16 +59,26 @@ impl SessionCa {
         self.ca_cert.der().clone()
     }
 
-    /// Write the CA certificate PEM into `dir` and return the file path for
-    /// `SSL_CERT_FILE` / `NODE_EXTRA_CA_CERTS` injection.
+    /// Write a trust bundle containing the host's native roots plus the
+    /// session CA into `dir`. Clients whose `SSL_CERT_FILE`/`CURL_CA_BUNDLE`
+    /// variable *replaces* the default trust store must still trust raw
+    /// (non-MITM) tunnels to allowlisted hosts, so the session CA alone is not
+    /// sufficient.
     pub fn write_pem(&self, dir: &Path) -> Result<PathBuf, SandboxError> {
         std::fs::create_dir_all(dir).map_err(|err| {
             SandboxError::execution(format!("create CA dir {}: {err}", dir.display()))
         })?;
         let path = dir.join("loom-sandbox-ca.pem");
-        std::fs::write(&path, &self.pem)
+        std::fs::write(&path, self.bundle_pem())
             .map_err(|err| SandboxError::execution(format!("write CA pem: {err}")))?;
         Ok(path)
+    }
+
+    /// PEM bundle = native system roots (if available) + this session CA.
+    pub fn bundle_pem(&self) -> String {
+        let mut out = native_roots_pem().clone();
+        out.push_str(&self.pem);
+        out
     }
 
     fn leaf_for(
@@ -114,6 +124,50 @@ impl SessionCa {
     }
 }
 
+fn native_roots_pem() -> &'static String {
+    static ROOTS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ROOTS.get_or_init(|| {
+        let mut out = String::new();
+        let native = rustls_native_certs::load_native_certs();
+        for cert in native.certs {
+            out.push_str(&pem_encode_cert(cert.as_ref()));
+        }
+        out
+    })
+}
+
+fn pem_encode_cert(der: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::with_capacity(der.len().div_ceil(3) * 4);
+    let mut index = 0;
+    while index < der.len() {
+        let b0 = der[index];
+        let b1 = der.get(index + 1).copied();
+        let b2 = der.get(index + 2).copied();
+        encoded.push(TABLE[(b0 >> 2) as usize] as char);
+        encoded.push(TABLE[(((b0 & 0x03) << 4) | (b1.unwrap_or(0) >> 4)) as usize] as char);
+        if let Some(b1) = b1 {
+            encoded.push(TABLE[(((b1 & 0x0f) << 2) | (b2.unwrap_or(0) >> 6)) as usize] as char);
+            if let Some(b2) = b2 {
+                encoded.push(TABLE[(b2 & 0x3f) as usize] as char);
+            } else {
+                encoded.push('=');
+            }
+        } else {
+            encoded.push('=');
+            encoded.push('=');
+        }
+        index += 3;
+    }
+    let mut out = String::from("-----BEGIN CERTIFICATE-----\n");
+    for chunk in encoded.as_bytes().chunks(64) {
+        out.push_str(std::str::from_utf8(chunk).expect("base64 is ascii"));
+        out.push('\n');
+    }
+    out.push_str("-----END CERTIFICATE-----\n");
+    out
+}
+
 /// Build an upstream TLS client config trusting system roots plus optional extra
 /// PEM root certificates (used for tests and internal CAs).
 pub fn upstream_client_config(extra_roots_pem: Option<&str>) -> Arc<ClientConfig> {
@@ -133,4 +187,21 @@ pub fn upstream_client_config(extra_roots_pem: Option<&str>) -> Arc<ClientConfig
         .with_safe_default_protocol_versions()
         .expect("default TLS versions supported by ring provider");
     Arc::new(builder.with_root_certificates(roots).with_no_client_auth())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundle_contains_native_roots_and_session_ca() {
+        let ca = SessionCa::generate().unwrap();
+        let bundle = ca.bundle_pem();
+        let certs: Vec<_> = rustls_pemfile::certs(&mut bundle.as_bytes())
+            .flatten()
+            .collect();
+        assert!(!certs.is_empty());
+        assert!(bundle.contains("BEGIN CERTIFICATE"));
+        assert!(bundle.ends_with(ca.pem()));
+    }
 }

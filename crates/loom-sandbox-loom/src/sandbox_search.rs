@@ -19,6 +19,7 @@ const GREP_MAX_MATCHES: usize = 200;
 const MAX_OUTPUT_BYTES: usize = 50 * 1024;
 const MAX_LINE_CHARS: usize = 500;
 const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const SKIPPED_DIRS: [&str; 4] = [".git", ".loom", "target", "node_modules"];
 
 /// Policy-enforcing search backend for `glob` and `grep`.
 #[derive(Clone)]
@@ -203,6 +204,12 @@ impl SearchBackend for SandboxSearchBackend {
                     if entry.path_is_symlink() {
                         return false;
                     }
+                    if entry.file_type().is_some_and(|ft| {
+                        ft.is_dir()
+                            && SKIPPED_DIRS.contains(&entry.file_name().to_string_lossy().as_ref())
+                    }) {
+                        return false;
+                    }
                     filter_backend.path_allowed(entry.path())
                 })
                 .build();
@@ -287,6 +294,12 @@ impl SearchBackend for SandboxSearchBackend {
                         return true;
                     }
                     if entry.path_is_symlink() {
+                        return false;
+                    }
+                    if entry.file_type().is_some_and(|ft| {
+                        ft.is_dir()
+                            && SKIPPED_DIRS.contains(&entry.file_name().to_string_lossy().as_ref())
+                    }) {
                         return false;
                     }
                     filter_backend.path_allowed(entry.path())

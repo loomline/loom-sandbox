@@ -49,12 +49,22 @@ impl SandboxStats {
 
     /// Render footer counter segment: `2 (r:1 w:0 net:1)`.
     pub fn footer_count(&self) -> String {
+        if self.other() == 0 {
+            return format!(
+                "{} (r:{} w:{} net:{})",
+                self.read() + self.write() + self.network(),
+                self.read(),
+                self.write(),
+                self.network()
+            );
+        }
         format!(
-            "{} (r:{} w:{} net:{})",
+            "{} (r:{} w:{} net:{} other:{})",
             self.total(),
             self.read(),
             self.write(),
-            self.network()
+            self.network(),
+            self.other()
         )
     }
 }

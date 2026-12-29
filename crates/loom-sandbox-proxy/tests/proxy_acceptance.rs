@@ -955,3 +955,170 @@ async fn placeholder_in_request_path_is_injected_and_redacted() {
     );
     proxy.shutdown();
 }
+
+#[test]
+fn credential_substitution_is_single_pass_and_debug_redacts_secrets() {
+    let store = CredentialStore::from_active(vec![
+        ActiveCredential {
+            env_var: "A".into(),
+            placeholder: "loom_ph_1".into(),
+            real_value: "real-one".into(),
+            allowed_hosts: vec!["localhost".into()],
+        },
+        ActiveCredential {
+            env_var: "B".into(),
+            placeholder: "loom_ph_10".into(),
+            real_value: "real-ten".into(),
+            allowed_hosts: vec!["localhost".into()],
+        },
+    ]);
+    assert_eq!(
+        store.inject("localhost", "loom_ph_10 loom_ph_1"),
+        "real-ten real-one"
+    );
+    let redact_only = CredentialStore::from_active(vec![ActiveCredential {
+        env_var: "SHORT".into(),
+        placeholder: "p".into(),
+        real_value: "RED".into(),
+        allowed_hosts: vec!["localhost".into()],
+    }]);
+    assert_eq!(redact_only.redact("RED"), "[REDACTED]");
+    let debug = format!("{store:?}");
+    assert!(!debug.contains("real-one"), "{debug}");
+    assert!(!debug.contains("real-ten"), "{debug}");
+}
+
+#[tokio::test]
+async fn truncated_upstream_response_fails_closed_without_reframing() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort",
+                )
+                .await;
+            let _ = stream.shutdown().await;
+        }
+    });
+    let proxy = start(base_config(
+        dir.path(),
+        "trunc",
+        NetworkPolicy::Allowlist {
+            domains: vec!["127.0.0.1".into()],
+            dynamic_approval: false,
+        },
+    ))
+    .await;
+    let response = http_via_proxy(proxy.port(), &format!("127.0.0.1:{port}"), "", "hi").await;
+    assert!(response.contains("502 Bad Gateway"), "{response}");
+    assert!(!response.contains("short"), "{response}");
+    proxy.shutdown();
+}
+
+#[tokio::test]
+async fn head_response_preserves_content_length_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 12345\r\nConnection: close\r\n\r\n")
+                .await;
+            let _ = stream.shutdown().await;
+        }
+    });
+    let proxy = start(base_config(
+        dir.path(),
+        "head",
+        NetworkPolicy::Allowlist {
+            domains: vec!["127.0.0.1".into()],
+            dynamic_approval: false,
+        },
+    ))
+    .await;
+    let mut stream = TcpStream::connect(("127.0.0.1", proxy.port()))
+        .await
+        .unwrap();
+    let target = format!("127.0.0.1:{port}");
+    let request = format!("HEAD http://{target}/ HTTP/1.1\r\nHost: {target}\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response)).await;
+    let text = String::from_utf8_lossy(&response);
+    assert!(text.contains("200 OK"), "{text}");
+    assert!(text.contains("Content-Length: 12345"), "{text}");
+    proxy.shutdown();
+}
+
+#[tokio::test]
+async fn legacy_numeric_ip_hosts_are_rejected_before_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_clone = Arc::clone(&calls);
+    let mut config = base_config(
+        dir.path(),
+        "numeric-ip",
+        NetworkPolicy::Allowlist {
+            domains: vec!["example.com".into()],
+            dynamic_approval: true,
+        },
+    );
+    config.interactive = true;
+    config.broker = Some(Arc::new(NetworkApprovalBrokerFn(
+        move |_: NetworkApprovalRequest| {
+            calls_clone.fetch_add(1, Ordering::SeqCst);
+            NetworkApprovalDecision::AllowOnce
+        },
+    )));
+    let proxy = start(config).await;
+    let response = http_via_proxy(proxy.port(), "2130706433:80", "", "hi").await;
+    assert!(response.contains("403 Forbidden"), "{response}");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    proxy.shutdown();
+}
+
+#[tokio::test]
+async fn shutdown_cancels_pending_approval_connections() {
+    let dir = tempfile::tempdir().unwrap();
+    let (upstream_port, _seen) = start_http_echo_server().await;
+    struct SlowBroker;
+    #[async_trait::async_trait]
+    impl loom_sandbox_proxy::NetworkApprovalBroker for SlowBroker {
+        async fn request_approval(
+            &self,
+            _request: NetworkApprovalRequest,
+        ) -> Result<NetworkApprovalDecision, String> {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            Ok(NetworkApprovalDecision::AllowOnce)
+        }
+    }
+    let mut config = base_config(
+        dir.path(),
+        "shutdown-cancel",
+        NetworkPolicy::Allowlist {
+            domains: Vec::new(),
+            dynamic_approval: true,
+        },
+    );
+    config.interactive = true;
+    config.broker = Some(Arc::new(SlowBroker));
+    let proxy = start(config).await;
+    let port = proxy.port();
+    let target = format!("localhost:{upstream_port}");
+    let request = tokio::spawn(async move { http_via_proxy(port, &target, "", "hi").await });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    proxy.shutdown();
+    let started = std::time::Instant::now();
+    let _ = tokio::time::timeout(Duration::from_secs(1), request)
+        .await
+        .expect("shutdown must cancel pending approval connection");
+    assert!(started.elapsed() < Duration::from_secs(1));
+}

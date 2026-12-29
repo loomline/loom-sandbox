@@ -245,13 +245,31 @@ pub fn parse_config(
             "--sandbox-dynamic-approval" => {
                 config.dynamic_approval = match inline_value.as_deref() {
                     Some(value) => parse_bool(value)?,
-                    None => true,
+                    None => {
+                        if let Some(next) = args.get(index)
+                            && let Ok(parsed) = parse_bool(next)
+                        {
+                            index += 1;
+                            parsed
+                        } else {
+                            true
+                        }
+                    }
                 };
             }
             "--sandbox-strict-permissions" => {
                 config.strict_permissions = match inline_value.as_deref() {
                     Some(value) => parse_bool(value)?,
-                    None => true,
+                    None => {
+                        if let Some(next) = args.get(index)
+                            && let Ok(parsed) = parse_bool(next)
+                        {
+                            index += 1;
+                            parsed
+                        } else {
+                            true
+                        }
+                    }
                 };
             }
             "--sandbox-escalate" | "--escalate" => {
@@ -311,7 +329,46 @@ pub fn parse_config(
             "DangerFullAccess/off requires explicit --sandbox-confirm (never allow_always)".into(),
         );
     }
+    validate_credentials(&config.credentials)?;
     Ok(config)
+}
+
+fn validate_credentials(bindings: &[CredentialBinding]) -> Result<(), String> {
+    let mut seen = std::collections::BTreeSet::new();
+    for binding in bindings {
+        if binding.env_var.trim().is_empty()
+            || binding
+                .env_var
+                .bytes()
+                .any(|b| !(b.is_ascii_alphanumeric() || b == b'_'))
+        {
+            return Err(format!("invalid credential env_var: {:?}", binding.env_var));
+        }
+        if !seen.insert(binding.env_var.as_str()) {
+            return Err(format!(
+                "duplicate credential binding for env_var {}",
+                binding.env_var
+            ));
+        }
+        if binding.allowed_hosts.is_empty()
+            || binding
+                .allowed_hosts
+                .iter()
+                .any(|host| host.trim().is_empty())
+        {
+            return Err(format!(
+                "credential binding {} requires non-empty allowed_hosts",
+                binding.env_var
+            ));
+        }
+        if !binding.placeholder.is_empty() && binding.placeholder.chars().any(char::is_whitespace) {
+            return Err(format!(
+                "credential placeholder for {} must not contain whitespace",
+                binding.env_var
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn parse_bool(value: &str) -> Result<bool, String> {
@@ -907,6 +964,47 @@ credentials = [{ env_var = "OPENAI_API_KEY", placeholder = "ph", allowed_hosts =
         )
         .unwrap();
         assert!(matches!(parsed.policy().network, NetworkPolicy::Deny));
+    }
+
+    #[test]
+    fn boolean_flags_accept_space_separated_values_without_swallowing_commands() {
+        let parsed = parse_config(
+            &args(&["--sandbox-dynamic-approval", "false", "--", "echo", "hi"]),
+            &BTreeMap::new(),
+            None,
+            Path::new("/cwd"),
+        )
+        .unwrap();
+        assert!(!parsed.dynamic_approval);
+        assert_eq!(parsed.command, vec!["echo".to_string(), "hi".to_string()]);
+
+        let parsed = parse_config(
+            &args(&["--sandbox-strict-permissions", "true", "--", "echo"]),
+            &BTreeMap::new(),
+            None,
+            Path::new("/cwd"),
+        )
+        .unwrap();
+        assert!(parsed.strict_permissions);
+        assert_eq!(parsed.command, vec!["echo".to_string()]);
+    }
+
+    #[test]
+    fn credential_bindings_are_validated() {
+        let config = r#"
+[sandbox]
+credentials = [{ env_var = "API_KEY", allowed_hosts = [] }]
+"#;
+        assert!(parse_config(&[], &BTreeMap::new(), Some(config), Path::new("/cwd")).is_err());
+
+        let config = r#"
+[sandbox]
+credentials = [
+  { env_var = "API_KEY", allowed_hosts = ["api.example.com"] },
+  { env_var = "API_KEY", allowed_hosts = ["api.example.com"] },
+]
+"#;
+        assert!(parse_config(&[], &BTreeMap::new(), Some(config), Path::new("/cwd")).is_err());
     }
 
     #[test]

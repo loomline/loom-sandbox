@@ -219,20 +219,24 @@ impl FsBackend for DriverFsBackend {
             return Err(FsError::cancelled("write cancelled"));
         }
         let target = self.check_write_path(path)?;
-        if let Ok(handle) = self.handle().await
-            && let Ok(meta) = self
-                .driver
-                .fs_metadata(&handle, &target, cancel.clone())
-                .await
-            && meta.is_symlink
+        let handle = self.handle().await?;
+        match self
+            .driver
+            .fs_metadata(&handle, &target, cancel.clone())
+            .await
         {
-            return Err(self.deny(
+            Ok(meta) if meta.is_symlink => Err(self.deny(
                 DenyKind::Write,
                 &target,
                 "refusing to write through symlink target",
-            ));
+            )),
+            Ok(_) => Ok(()),
+            Err(SandboxError::Execution(message)) if message.contains("path not found") => Ok(()),
+            Err(err) => {
+                self.record_driver_denial(&err);
+                Err(map_driver_error(err))
+            }
         }
-        Ok(())
     }
 
     async fn verify_read_target(
@@ -246,16 +250,22 @@ impl FsBackend for DriverFsBackend {
             return Err(FsError::cancelled("read cancelled"));
         }
         let target = self.check_read_path(path)?;
-        if let Ok(handle) = self.handle().await
-            && let Ok(meta) = self
-                .driver
-                .fs_metadata(&handle, &target, cancel.clone())
-                .await
-            && meta.is_symlink
+        let handle = self.handle().await?;
+        match self
+            .driver
+            .fs_metadata(&handle, &target, cancel.clone())
+            .await
         {
-            return Err(self.deny(DenyKind::Read, &target, "refusing to read symlink"));
+            Ok(meta) if meta.is_symlink => {
+                Err(self.deny(DenyKind::Read, &target, "refusing to read symlink"))
+            }
+            Ok(_) => Ok(()),
+            Err(SandboxError::Execution(message)) if message.contains("path not found") => Ok(()),
+            Err(err) => {
+                self.record_driver_denial(&err);
+                Err(map_driver_error(err))
+            }
         }
-        Ok(())
     }
 }
 
@@ -337,6 +347,41 @@ impl DriverSearchBackend {
             .await
             .map_err(|err| self.error_result(err))
     }
+
+    fn prepare_search_scope(
+        &self,
+        root: &Path,
+        path: Option<&str>,
+    ) -> Result<(PathBuf, Option<String>), Box<ToolResult>> {
+        let path_policy = self.policy.path_policy();
+        let root = match path_policy.check_read(root) {
+            Ok(root) => root,
+            Err((kind, target, hint)) => {
+                return Err(Box::new(self.denied(
+                    kind,
+                    &target.display().to_string(),
+                    &hint,
+                )));
+            }
+        };
+        let path = match path {
+            Some(path) => {
+                let candidate = resolve_path(&root, path);
+                match path_policy.check_read(&candidate) {
+                    Ok(prepared) => Some(prepared.display().to_string()),
+                    Err((kind, target, hint)) => {
+                        return Err(Box::new(self.denied(
+                            kind,
+                            &target.display().to_string(),
+                            &hint,
+                        )));
+                    }
+                }
+            }
+            None => None,
+        };
+        Ok((root, path))
+    }
 }
 
 #[async_trait]
@@ -349,14 +394,10 @@ impl SearchBackend for DriverSearchBackend {
             Ok(handle) => handle,
             Err(result) => return result,
         };
-        let path_policy = self.policy.path_policy();
-        let root = path_policy.prepare(&request.root);
-        let path = request.path.as_deref().map(|p| {
-            path_policy
-                .prepare(&resolve_path(&root, p))
-                .display()
-                .to_string()
-        });
+        let (root, path) = match self.prepare_search_scope(&request.root, request.path.as_deref()) {
+            Ok(scope) => scope,
+            Err(result) => return *result,
+        };
         let query = SearchQuery::Glob {
             root,
             pattern: normalize_pattern(&request.pattern),
@@ -386,14 +427,10 @@ impl SearchBackend for DriverSearchBackend {
             Ok(handle) => handle,
             Err(result) => return result,
         };
-        let path_policy = self.policy.path_policy();
-        let root = path_policy.prepare(&request.root);
-        let path = request.path.as_deref().map(|p| {
-            path_policy
-                .prepare(&resolve_path(&root, p))
-                .display()
-                .to_string()
-        });
+        let (root, path) = match self.prepare_search_scope(&request.root, request.path.as_deref()) {
+            Ok(scope) => scope,
+            Err(result) => return *result,
+        };
         let query = SearchQuery::Grep {
             root,
             pattern: request.pattern,
