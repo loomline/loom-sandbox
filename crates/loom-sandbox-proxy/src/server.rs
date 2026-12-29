@@ -2,9 +2,12 @@
 //! TLS MITM Credential Injection Proxy.
 
 use std::collections::{BTreeMap, HashSet};
+use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use loom_sandbox_core::{
@@ -12,7 +15,7 @@ use loom_sandbox_core::{
     mark_owned_dir, safe_session_component,
 };
 use rustls::ClientConfig;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
@@ -454,9 +457,30 @@ async fn handle_http(mut client: TcpStream, state: Arc<ProxyState>) -> Result<()
             .map_err(|err| SandboxError::execution(format!("write CONNECT response: {err}")))?;
         client.flush().await.ok();
         if state.credentials.has_binding_for(&normalized) {
-            return mitm_https(client, &normalized, port, state, upstream).await;
+            let first = match leftover.first().copied() {
+                Some(byte) => Some(byte),
+                None => peek_first_byte(&client).await,
+            };
+            if first == Some(0x16) {
+                return mitm_https(
+                    PrefixedStream::new(client, leftover),
+                    &normalized,
+                    port,
+                    state,
+                    upstream,
+                )
+                .await;
+            }
+            return mitm_plain_http(
+                PrefixedStream::new(client, leftover),
+                &normalized,
+                port,
+                state,
+                upstream,
+            )
+            .await;
         }
-        return copy_tunnel(client, upstream).await;
+        return copy_tunnel(client, upstream, leftover).await;
     }
 
     // Plain HTTP proxy request.
@@ -499,15 +523,17 @@ async fn handle_http(mut client: TcpStream, state: Arc<ProxyState>) -> Result<()
         request,
         Some(&authority),
     );
-    let mut upstream = TcpStream::connect((normalized.as_str(), port))
-        .await
-        .map_err(|err| {
-            SandboxError::execution(format!("connect upstream {normalized}:{port}: {err}"))
-        })?;
-    upstream
-        .write_all(&rewritten)
-        .await
-        .map_err(|err| SandboxError::execution(format!("write upstream: {err}")))?;
+    let mut upstream = match TcpStream::connect((normalized.as_str(), port)).await {
+        Ok(stream) => stream,
+        Err(_) => {
+            let _ = client.write_all(BAD_GATEWAY_RESPONSE).await;
+            return Ok(());
+        }
+    };
+    if upstream.write_all(&rewritten).await.is_err() {
+        let _ = client.write_all(BAD_GATEWAY_RESPONSE).await;
+        return Ok(());
+    }
     upstream.flush().await.ok();
     let Some(response) = read_http_response(&mut upstream, &method).await else {
         let _ = client.write_all(BAD_GATEWAY_RESPONSE).await;
@@ -529,13 +555,16 @@ async fn handle_http(mut client: TcpStream, state: Arc<ProxyState>) -> Result<()
     Ok(())
 }
 
-async fn mitm_https(
-    client: TcpStream,
+async fn mitm_https<S>(
+    client: S,
     host: &str,
     port: u16,
     state: Arc<ProxyState>,
     upstream_tcp: TcpStream,
-) -> Result<(), SandboxError> {
+) -> Result<(), SandboxError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let server_config = state.ca.server_config_for(host)?;
     let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
     let mut tls_client = match tokio::time::timeout(IO_TIMEOUT, acceptor.accept(client)).await {
@@ -598,7 +627,170 @@ async fn mitm_https(
     Ok(())
 }
 
-async fn copy_tunnel(mut client: TcpStream, mut upstream: TcpStream) -> Result<(), SandboxError> {
+async fn peek_first_byte(stream: &TcpStream) -> Option<u8> {
+    let mut byte = [0u8; 1];
+    match tokio::time::timeout(IO_TIMEOUT, stream.peek(&mut byte)).await {
+        Ok(Ok(1)) => Some(byte[0]),
+        _ => None,
+    }
+}
+
+async fn mitm_plain_http<S>(
+    mut client: S,
+    host: &str,
+    port: u16,
+    state: Arc<ProxyState>,
+    mut upstream: TcpStream,
+) -> Result<(), SandboxError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (head, leftover) = match read_http_head(&mut client).await {
+        Ok(head) => head,
+        Err(_) => return Ok(()),
+    };
+    if validate_head(&head).is_err() {
+        let _ = client
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        return Ok(());
+    }
+    let Some((method, target, version)) = parse_request_line(&head) else {
+        let _ = client
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        return Ok(());
+    };
+    if method.eq_ignore_ascii_case("CONNECT") {
+        let _ = client
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        return Ok(());
+    }
+    let request = match read_http_request_with_body(&head, leftover, &mut client).await {
+        Ok(request) => request,
+        Err(_) => {
+            let _ = client
+                .write_all(
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            return Ok(());
+        }
+    };
+    let authority = host_header_value(host, port, if port == 80 { 80 } else { 443 });
+    let rewritten = rewrite_request(
+        &state,
+        host,
+        &method,
+        &target,
+        &version,
+        request,
+        Some(&authority),
+    );
+    upstream
+        .write_all(&rewritten)
+        .await
+        .map_err(|err| SandboxError::execution(format!("write upstream: {err}")))?;
+    upstream.flush().await.ok();
+    let Some(response) = read_http_response(&mut upstream, &method).await else {
+        let _ = client.write_all(BAD_GATEWAY_RESPONSE).await;
+        return Ok(());
+    };
+    let Some(rewritten) = rewrite_http_response(
+        &response,
+        &state.credentials,
+        method.eq_ignore_ascii_case("HEAD"),
+    ) else {
+        let _ = client.write_all(BAD_GATEWAY_RESPONSE).await;
+        return Ok(());
+    };
+    client
+        .write_all(&rewritten)
+        .await
+        .map_err(|err| SandboxError::execution(format!("write client: {err}")))?;
+    client.flush().await.ok();
+    let _ = client.shutdown().await;
+    Ok(())
+}
+
+struct PrefixedStream<S> {
+    prefix: Vec<u8>,
+    pos: usize,
+    inner: S,
+}
+
+impl<S> PrefixedStream<S> {
+    fn new(inner: S, prefix: Vec<u8>) -> Self {
+        Self {
+            prefix,
+            pos: 0,
+            inner,
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.pos < this.prefix.len() {
+            let remaining = &this.prefix[this.pos..];
+            let take = remaining.len().min(buf.remaining());
+            if take > 0 {
+                buf.put_slice(&remaining[..take]);
+                this.pos += take;
+            }
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        Pin::new(&mut this.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        Pin::new(&mut this.inner).poll_shutdown(cx)
+    }
+}
+
+async fn copy_tunnel(
+    mut client: TcpStream,
+    mut upstream: TcpStream,
+    initial_client_bytes: Vec<u8>,
+) -> Result<(), SandboxError> {
+    if !initial_client_bytes.is_empty() {
+        upstream
+            .write_all(&initial_client_bytes)
+            .await
+            .map_err(|err| {
+                SandboxError::execution(format!("write pipelined tunnel bytes: {err}"))
+            })?;
+        upstream.flush().await.ok();
+    }
     let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
     Ok(())
 }
@@ -612,7 +804,11 @@ async fn handle_socks5(mut client: TcpStream, state: Arc<ProxyState>) -> Result<
     if client.read_exact(&mut methods).await.is_err() {
         return Ok(());
     }
-    // No-auth only.
+    // No-auth only; refuse clients that do not offer method 0.
+    if !methods.contains(&0) {
+        client.write_all(&[5, 0xff]).await.ok();
+        return Ok(());
+    }
     client.write_all(&[5, 0]).await.ok();
     let mut req = [0u8; 4];
     if client.read_exact(&mut req).await.is_err() || req[0] != 5 {
@@ -670,9 +866,12 @@ async fn handle_socks5(mut client: TcpStream, state: Arc<ProxyState>) -> Result<
     };
     client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.ok();
     if state.credentials.has_binding_for(&normalized) {
-        return mitm_https(client, &normalized, port, state, upstream).await;
+        if peek_first_byte(&client).await == Some(0x16) {
+            return mitm_https(client, &normalized, port, state, upstream).await;
+        }
+        return mitm_plain_http(client, &normalized, port, state, upstream).await;
     }
-    copy_tunnel(client, upstream).await
+    copy_tunnel(client, upstream, Vec::new()).await
 }
 
 async fn read_http_head<S: AsyncRead + Unpin>(
@@ -930,6 +1129,12 @@ fn rewrite_http_response(
             }
             continue;
         }
+        if key_trim.eq_ignore_ascii_case("connection")
+            || key_trim.eq_ignore_ascii_case("keep-alive")
+            || key_trim.eq_ignore_ascii_case("proxy-connection")
+        {
+            continue;
+        }
         if key_trim.eq_ignore_ascii_case("content-encoding") && !bodyless {
             let is_identity = value
                 .split(',')
@@ -971,7 +1176,7 @@ fn rewrite_http_response(
     if !bodyless && (had_content_length || chunked || !body.is_empty()) {
         out.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
     }
-    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(b"Connection: close\r\n\r\n");
     out.extend_from_slice(&body);
     Some(out)
 }

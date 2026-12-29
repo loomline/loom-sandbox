@@ -17,6 +17,7 @@ use crate::policy::{DenyKind, SandboxPolicy, normalize_lexical};
 struct MockSession {
     policy: SandboxPolicy,
     files: BTreeMap<PathBuf, Vec<u8>>,
+    symlinks: std::collections::BTreeSet<PathBuf>,
 }
 
 /// In-memory fail-closed sandbox driver for tests and host dry-runs.
@@ -100,6 +101,17 @@ impl MockDriver {
             .unwrap_or_default()
     }
 
+    pub fn seed_symlink(&self, session_id: &str, path: impl Into<PathBuf>) {
+        if let Some(session) = self
+            .sessions
+            .lock()
+            .expect("sessions lock")
+            .get_mut(session_id)
+        {
+            session.symlinks.insert(normalize_lexical(&path.into()));
+        }
+    }
+
     pub fn seed_file(&self, session_id: &str, path: impl Into<PathBuf>, bytes: impl Into<Vec<u8>>) {
         if let Some(session) = self
             .sessions
@@ -179,6 +191,7 @@ impl SandboxDriver for MockDriver {
             MockSession {
                 policy: policy.clone(),
                 files: BTreeMap::new(),
+                symlinks: std::collections::BTreeSet::new(),
             },
         );
         Ok(SandboxHandle {
@@ -306,6 +319,14 @@ impl SandboxDriver for MockDriver {
             session.policy.check_read(&path).map_err(|(kind, hint)| {
                 SandboxError::denied(kind, path.display().to_string(), hint)
             })?;
+            if session.symlinks.contains(&path) {
+                return Ok(FsMetadata {
+                    len: 0,
+                    is_file: false,
+                    is_dir: false,
+                    is_symlink: true,
+                });
+            }
             if let Some(bytes) = session.files.get(&path) {
                 return Ok(FsMetadata {
                     len: bytes.len() as u64,

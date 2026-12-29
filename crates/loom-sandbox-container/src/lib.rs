@@ -897,7 +897,14 @@ impl SandboxDriver for DockerDriver {
                             if dest_read_masked(&dest) {
                                 continue;
                             }
-                            push_bind(&mut mounts, &entry, &dest, true);
+                            if std::fs::symlink_metadata(&entry)
+                                .is_ok_and(|meta| meta.file_type().is_symlink())
+                            {
+                                let mask = create_mask(&state_root, &mut mask_counter, false)?;
+                                push_bind(&mut mounts, &mask, &dest, true);
+                            } else {
+                                push_bind(&mut mounts, &entry, &dest, true);
+                            }
                             write_masked_dests.push(dest);
                         }
                     }
@@ -908,7 +915,14 @@ impl SandboxDriver for DockerDriver {
                             && !dest_read_masked(&dest)
                             && source.exists()
                         {
-                            push_bind(&mut mounts, &source, &dest, true);
+                            if std::fs::symlink_metadata(&source)
+                                .is_ok_and(|meta| meta.file_type().is_symlink())
+                            {
+                                let mask = create_mask(&state_root, &mut mask_counter, false)?;
+                                push_bind(&mut mounts, &mask, &dest, true);
+                            } else {
+                                push_bind(&mut mounts, &source, &dest, true);
+                            }
                             write_masked_dests.push(dest);
                         }
                     }
@@ -919,7 +933,12 @@ impl SandboxDriver for DockerDriver {
                 if dest_read_masked(&dest) {
                     continue;
                 }
-                if source.exists() {
+                if std::fs::symlink_metadata(&source)
+                    .is_ok_and(|meta| meta.file_type().is_symlink())
+                {
+                    let mask = create_mask(&state_root, &mut mask_counter, true)?;
+                    push_bind(&mut mounts, &mask, &dest, true);
+                } else if source.exists() {
                     push_bind(&mut mounts, &source, &dest, true);
                 } else {
                     let mask = create_mask(&state_root, &mut mask_counter, true)?;
@@ -1095,6 +1114,47 @@ impl SandboxDriver for DockerDriver {
         cmd.kill_on_drop(true);
         #[cfg(unix)]
         cmd.process_group(0);
+        #[cfg(unix)]
+        if container.is_none() {
+            let max_cpu_seconds = policy.limits.max_cpu_seconds;
+            let max_memory = policy.limits.max_memory_bytes;
+            let max_pids = policy.limits.max_pids;
+            if max_cpu_seconds.is_some() || max_memory.is_some() || max_pids.is_some() {
+                // SAFETY: only async-signal-safe libc setrlimit calls run in the child.
+                unsafe {
+                    cmd.pre_exec(move || {
+                        if let Some(seconds) = max_cpu_seconds {
+                            let limit = libc::rlimit {
+                                rlim_cur: seconds as libc::rlim_t,
+                                rlim_max: seconds as libc::rlim_t,
+                            };
+                            if libc::setrlimit(libc::RLIMIT_CPU, &limit) != 0 {
+                                return Err(std::io::Error::last_os_error());
+                            }
+                        }
+                        if let Some(bytes) = max_memory {
+                            let limit = libc::rlimit {
+                                rlim_cur: bytes as libc::rlim_t,
+                                rlim_max: bytes as libc::rlim_t,
+                            };
+                            if libc::setrlimit(libc::RLIMIT_AS, &limit) != 0 {
+                                return Err(std::io::Error::last_os_error());
+                            }
+                        }
+                        if let Some(pids) = max_pids {
+                            let limit = libc::rlimit {
+                                rlim_cur: pids as libc::rlim_t,
+                                rlim_max: pids as libc::rlim_t,
+                            };
+                            if libc::setrlimit(libc::RLIMIT_NPROC, &limit) != 0 {
+                                return Err(std::io::Error::last_os_error());
+                            }
+                        }
+                        Ok(())
+                    });
+                }
+            }
+        }
         let mut child = cmd
             .spawn()
             .map_err(|err| SandboxError::execution(format!("spawn docker exec: {err}")))?;
@@ -1237,6 +1297,13 @@ impl SandboxDriver for DockerDriver {
             }
         }
         kill_process_group(pid);
+        if let Some(container) = &container
+            && !pidfile.is_empty()
+        {
+            // Terminate any background process-group members left behind and
+            // remove the in-container pidfile even after a normal exit.
+            self.kill_container_command(container, &pidfile).await;
+        }
         if let Ok(mut pids) = tracked_pids.lock()
             && let Some(pid) = pid
         {
@@ -1336,13 +1403,31 @@ impl SandboxDriver for DockerDriver {
             Ok((session.container.clone(), cpath, None))
         })?;
         if let Some(path) = direct_path {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|err| SandboxError::execution(err.to_string()))?;
+            let Some(parent) = path.parent() else {
+                return Err(SandboxError::execution(format!(
+                    "write {} has no parent directory",
+                    path.display()
+                )));
+            };
+            std::fs::create_dir_all(parent)
+                .map_err(|err| SandboxError::execution(err.to_string()))?;
+            let id = NEXT_APPLY_TEMP.fetch_add(1, Ordering::Relaxed);
+            let temp = parent.join(format!(".loom-write-{}-{id}.tmp", std::process::id()));
+            if let Err(err) = std::fs::write(&temp, bytes) {
+                let _ = std::fs::remove_file(&temp);
+                return Err(SandboxError::execution(format!(
+                    "write {}: {err}",
+                    path.display()
+                )));
             }
-            return std::fs::write(&path, bytes).map_err(|err| {
-                SandboxError::execution(format!("write {}: {err}", path.display()))
-            });
+            if let Err(err) = std::fs::rename(&temp, &path) {
+                let _ = std::fs::remove_file(&temp);
+                return Err(SandboxError::execution(format!(
+                    "write {}: {err}",
+                    path.display()
+                )));
+            }
+            return Ok(());
         }
         let dir = Path::new(&cpath)
             .parent()

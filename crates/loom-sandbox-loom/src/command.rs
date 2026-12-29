@@ -16,7 +16,13 @@ use loom_sandbox_core::{
 use crate::path_policy::SharedPolicy;
 use crate::stats::SandboxStats;
 
-type DangerSavedPolicy = (Vec<String>, Vec<String>, NetworkPolicy);
+type DangerSavedPolicy = (
+    Vec<std::path::PathBuf>,
+    Vec<std::path::PathBuf>,
+    Vec<String>,
+    Vec<String>,
+    NetworkPolicy,
+);
 
 const SANDBOX_COMMAND_DESCRIPTION: &str =
     "Inspect and control the sandbox session (status, mode, strict, net, audit, diff, apply)";
@@ -490,6 +496,8 @@ fn normalize_mode_policy(
             && let Ok(mut saved) = env_before_danger.lock()
         {
             *saved = Some((
+                policy.deny_read_paths.clone(),
+                policy.deny_write_paths.clone(),
                 policy.env.allow_vars.clone(),
                 policy.env.deny_patterns.clone(),
                 policy.network.clone(),
@@ -508,7 +516,11 @@ fn normalize_mode_policy(
                 .lock()
                 .unwrap_or_else(|err| err.into_inner())
                 .take();
-            if let Some((allow_vars, deny_patterns, network)) = saved {
+            if let Some((deny_read_paths, deny_write_paths, allow_vars, deny_patterns, network)) =
+                saved
+            {
+                next.deny_read_paths = deny_read_paths;
+                next.deny_write_paths = deny_write_paths;
                 next.env.allow_vars = allow_vars;
                 next.env.deny_patterns = deny_patterns;
                 next.network = network;

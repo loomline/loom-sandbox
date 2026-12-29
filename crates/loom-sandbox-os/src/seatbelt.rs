@@ -541,7 +541,11 @@ pub fn build_seatbelt_profile_with_read_paths(
         " (subpath \"{}\")",
         escape_sbpl(&workspace_root.to_string_lossy())
     ));
-    for path in &policy.extra_read_paths {
+    for path in policy
+        .extra_read_paths
+        .iter()
+        .chain(policy.extra_write_paths.iter())
+    {
         out.push_str(&format!(
             " (subpath \"{}\")",
             escape_sbpl(&path.to_string_lossy())
@@ -594,6 +598,15 @@ pub fn build_seatbelt_profile_with_read_paths(
                 out.push_str(&regex);
             } else {
                 out.push_str(&format!(" (subpath {})", path_literal(entry)));
+            }
+        }
+        let workspace_regex = escape_regex_literal(&workspace_root.to_string_lossy());
+        for protected in [".git", ".loom"] {
+            if policy.is_write_denied(&workspace_root.join(protected)) {
+                let name = escape_regex_literal(protected);
+                out.push_str(&format!(
+                    " (regex #\"^{workspace_regex}/(.*/)?{name}(/|$)\")"
+                ));
             }
         }
         out.push_str(")\n");
@@ -666,6 +679,18 @@ mod tests {
             "{profile}"
         );
         assert!(profile.contains(r#"(remote ip "localhost:12345")"#));
+    }
+
+    #[test]
+    fn profile_grants_read_and_write_for_extra_write_paths() {
+        let policy =
+            SandboxPolicy::workspace_default("/tmp/ws").with_extra_write_path("/tmp/cache");
+        let profile = build_seatbelt_profile(&policy, Path::new("/tmp/ws"));
+        let allow_sections = &profile[..profile.find("(deny file-").expect("deny section")];
+        assert!(
+            allow_sections.matches(r#"(subpath "/tmp/cache")"#).count() >= 2,
+            "extra write path must be both readable and writable: {profile}"
+        );
     }
 
     #[test]

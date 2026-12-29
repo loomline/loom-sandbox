@@ -164,19 +164,29 @@ impl SearchBackend for SandboxSearchBackend {
         if cancel.is_cancelled() {
             return ToolResult::error_kind(ErrorKind::Cancelled, "glob cancelled");
         }
-        let root = self
-            .path_policy
-            .path_policy()
-            .workspace_root()
-            .to_path_buf();
-        let base = match &request.path {
-            Some(path) => match self.check_dir(&resolve_path(&root, path)) {
-                Ok(base) => base,
-                Err(result) => return *result,
-            },
-            None => root.clone(),
+        let root = match self.check_dir(&request.root) {
+            Ok(root) => root,
+            Err(result) => return *result,
         };
-        let pattern = normalize_pattern(&request.pattern);
+        let absolute = Path::new(&request.pattern).is_absolute();
+        let (walk_root, pattern) = if absolute {
+            let walk_root = absolute_walk_root(&request.pattern);
+            let pattern = normalize_pattern(&request.pattern);
+            (walk_root, pattern)
+        } else {
+            let base = match &request.path {
+                Some(path) => match self.check_dir(&resolve_path(&root, path)) {
+                    Ok(base) => base,
+                    Err(result) => return *result,
+                },
+                None => root.clone(),
+            };
+            (base, normalize_pattern(&request.pattern))
+        };
+        let base = match self.check_dir(&walk_root) {
+            Ok(base) => base,
+            Err(result) => return *result,
+        };
         let source = match glob_to_regex(&pattern) {
             Ok(source) => source,
             Err(err) => return ToolResult::error(err),
@@ -222,11 +232,14 @@ impl SearchBackend for SandboxSearchBackend {
                     continue;
                 }
                 let path = entry.into_path();
-                let candidate = path
-                    .strip_prefix(&base)
-                    .unwrap_or(path.as_path())
-                    .to_string_lossy()
-                    .replace('\\', "/");
+                let candidate = if absolute {
+                    path.to_string_lossy().replace('\\', "/")
+                } else {
+                    path.strip_prefix(&base)
+                        .unwrap_or(path.as_path())
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                };
                 if matcher.is_match(&candidate) {
                     matches.push(display_path(&root, &path));
                     if matches.len() >= GLOB_MAX_MATCHES {
@@ -264,11 +277,10 @@ impl SearchBackend for SandboxSearchBackend {
             },
             None => None,
         };
-        let root = self
-            .path_policy
-            .path_policy()
-            .workspace_root()
-            .to_path_buf();
+        let root = match self.check_dir(&request.root) {
+            Ok(root) => root,
+            Err(result) => return *result,
+        };
         let target = match &request.path {
             Some(path) => match self.check_dir(&resolve_path(&root, path)) {
                 Ok(target) => target,
@@ -451,6 +463,34 @@ fn read_file_nofollow(path: &Path) -> std::io::Result<Vec<u8>> {
         ));
     }
     std::fs::read(path)
+}
+
+fn is_glob_meta(segment: &str) -> bool {
+    segment.contains(['*', '?', '['])
+}
+
+fn absolute_walk_root(pattern: &str) -> PathBuf {
+    let mut prefix = PathBuf::new();
+    for component in Path::new(pattern).components() {
+        match component {
+            std::path::Component::Prefix(p) => prefix.push(p.as_os_str()),
+            std::path::Component::RootDir => prefix.push(component.as_os_str()),
+            std::path::Component::Normal(seg) => {
+                if is_glob_meta(&seg.to_string_lossy()) {
+                    break;
+                }
+                prefix.push(seg);
+            }
+            std::path::Component::CurDir | std::path::Component::ParentDir => {
+                prefix.push(component.as_os_str())
+            }
+        }
+    }
+    if prefix.as_os_str().is_empty() {
+        PathBuf::from("/")
+    } else {
+        prefix
+    }
 }
 
 fn normalize_pattern(raw: &str) -> String {

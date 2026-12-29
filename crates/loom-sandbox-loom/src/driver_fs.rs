@@ -348,6 +348,24 @@ impl DriverSearchBackend {
             .map_err(|err| self.error_result(err))
     }
 
+    async fn reject_symlink_target(
+        &self,
+        handle: &loom_sandbox_core::SandboxHandle,
+        path: &Path,
+        cancel: CancellationToken,
+    ) -> Result<(), ToolResult> {
+        match self.driver.fs_metadata(handle, path, cancel).await {
+            Ok(meta) if meta.is_symlink => Err(self.denied(
+                DenyKind::Read,
+                &path.display().to_string(),
+                "refusing to search through symlink",
+            )),
+            Ok(_) => Ok(()),
+            Err(err @ SandboxError::Denied { .. }) => Err(self.error_result(err)),
+            Err(_) => Ok(()),
+        }
+    }
+
     fn prepare_search_scope(
         &self,
         root: &Path,
@@ -398,6 +416,19 @@ impl SearchBackend for DriverSearchBackend {
             Ok(scope) => scope,
             Err(result) => return *result,
         };
+        if let Err(result) = self
+            .reject_symlink_target(&handle, &root, cancel.clone())
+            .await
+        {
+            return result;
+        }
+        if let Some(path) = &path
+            && let Err(result) = self
+                .reject_symlink_target(&handle, Path::new(path), cancel.clone())
+                .await
+        {
+            return result;
+        }
         let query = SearchQuery::Glob {
             root,
             pattern: normalize_pattern(&request.pattern),
@@ -431,6 +462,19 @@ impl SearchBackend for DriverSearchBackend {
             Ok(scope) => scope,
             Err(result) => return *result,
         };
+        if let Err(result) = self
+            .reject_symlink_target(&handle, &root, cancel.clone())
+            .await
+        {
+            return result;
+        }
+        if let Some(path) = &path
+            && let Err(result) = self
+                .reject_symlink_target(&handle, Path::new(path), cancel.clone())
+                .await
+        {
+            return result;
+        }
         let query = SearchQuery::Grep {
             root,
             pattern: request.pattern,

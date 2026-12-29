@@ -417,9 +417,17 @@ pub fn build_bwrap_args(policy: &SandboxPolicy) -> Vec<String> {
         if raw.ends_with('*') {
             for path in wildcard_matching_entries(entry) {
                 if mounted(&path) && path.exists() && !already_read_masked(&path) {
-                    args.push("--ro-bind".into());
-                    args.push(path.to_string_lossy().into_owned());
-                    args.push(path.to_string_lossy().into_owned());
+                    if std::fs::symlink_metadata(&path)
+                        .is_ok_and(|meta| meta.file_type().is_symlink())
+                    {
+                        args.push("--ro-bind".into());
+                        args.push("/dev/null".into());
+                        args.push(path.to_string_lossy().into_owned());
+                    } else {
+                        args.push("--ro-bind".into());
+                        args.push(path.to_string_lossy().into_owned());
+                        args.push(path.to_string_lossy().into_owned());
+                    }
                 }
             }
             continue;
@@ -427,7 +435,13 @@ pub fn build_bwrap_args(policy: &SandboxPolicy) -> Vec<String> {
         if !mounted(entry) || already_read_masked(entry) {
             continue;
         }
-        if entry.exists() {
+        if std::fs::symlink_metadata(entry).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            // Never use a workspace symlink as a bind source: bwrap would
+            // follow it and expose the target read-only inside the sandbox.
+            args.push("--ro-bind".into());
+            args.push("/dev/null".into());
+            args.push(raw.into_owned());
+        } else if entry.exists() {
             args.push("--ro-bind".into());
             args.push(raw.clone().into_owned());
             args.push(raw.into_owned());
@@ -442,7 +456,68 @@ pub fn build_bwrap_args(policy: &SandboxPolicy) -> Vec<String> {
             args.push(raw.into_owned());
         }
     }
+    // Protect nested repository/workflow directories too when the root entry
+    // is on the deny-write list (matching the default policy).
+    if policy.mode == SandboxMode::WorkspaceWrite {
+        for protected in [".git", ".loom"] {
+            let root_entry = policy.workspace_root.join(protected);
+            if !policy.is_write_denied(&root_entry) {
+                continue;
+            }
+            for path in nested_protected_dirs(&policy.workspace_root, protected) {
+                if read_masked
+                    .iter()
+                    .any(|masked| prefix_contains(masked, &path))
+                    || already_read_masked(&path)
+                {
+                    continue;
+                }
+                if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink())
+                {
+                    args.push("--ro-bind".into());
+                    args.push("/dev/null".into());
+                    args.push(path.to_string_lossy().into_owned());
+                } else if path.exists() {
+                    args.push("--ro-bind".into());
+                    args.push(path.to_string_lossy().into_owned());
+                    args.push(path.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
     args
+}
+
+fn nested_protected_dirs(root: &Path, name: &str) -> Vec<PathBuf> {
+    fn walk(dir: &Path, name: &str, depth: usize, out: &mut Vec<PathBuf>) {
+        if depth > 64 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let entry_name = entry.file_name();
+            let entry_name = entry_name.to_string_lossy();
+            let path = entry.path();
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if entry_name == name {
+                if depth > 0 {
+                    out.push(path);
+                }
+                continue;
+            }
+            if file_type.is_dir() && !file_type.is_symlink() {
+                walk(&path, name, depth + 1, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, name, 0, &mut out);
+    out.sort();
+    out
 }
 
 fn push_read_mask(args: &mut Vec<String>, path: &Path) {
@@ -578,6 +653,67 @@ mod tests {
             )),
             "{joined}"
         );
+    }
+
+    #[test]
+    fn wildcard_deny_write_symlink_is_masked_instead_of_bound() {
+        let ws = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("secret"), b"x").unwrap();
+        std::os::unix::fs::symlink(outside.path().join("secret"), ws.path().join(".env.local"))
+            .unwrap();
+        let policy = SandboxPolicy::workspace_default(ws.path());
+        let args = build_bwrap_args(&policy);
+        let joined = args.join(" ");
+        let env_path = ws.path().join(".env.local");
+        assert!(
+            joined.contains(&format!("--ro-bind /dev/null {}", env_path.display())),
+            "{joined}"
+        );
+        assert!(
+            !joined.contains(&format!(
+                "--ro-bind {} {}",
+                env_path.display(),
+                env_path.display()
+            )),
+            "{joined}"
+        );
+    }
+
+    #[test]
+    fn deny_write_symlink_is_masked_instead_of_bound() {
+        let ws = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::create_dir_all(outside.path().join("secret")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), ws.path().join(".git")).unwrap();
+        let policy = SandboxPolicy::workspace_default(ws.path());
+        let args = build_bwrap_args(&policy);
+        let joined = args.join(" ");
+        let git = ws.path().join(".git");
+        assert!(
+            joined.contains(&format!("--ro-bind /dev/null {}", git.display())),
+            "symlinked deny path must be masked, not bind-mounted: {joined}"
+        );
+        assert!(
+            !joined.contains(&format!("--ro-bind {} {}", git.display(), git.display())),
+            "{joined}"
+        );
+    }
+
+    #[test]
+    fn nests_git_and_loom_directories_read_only() {
+        let ws = tempfile::tempdir().unwrap();
+        fs::create_dir_all(ws.path().join("sub/.git")).unwrap();
+        fs::create_dir_all(ws.path().join("other/.loom")).unwrap();
+        let policy = SandboxPolicy::workspace_default(ws.path());
+        let args = build_bwrap_args(&policy);
+        let joined = args.join(" ");
+        for path in [ws.path().join("sub/.git"), ws.path().join("other/.loom")] {
+            assert!(
+                joined.contains(&format!("--ro-bind {0} {0}", path.display())),
+                "nested protected dir must be read-only: {joined}"
+            );
+        }
     }
 
     #[test]

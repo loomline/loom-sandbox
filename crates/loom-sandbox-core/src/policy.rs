@@ -349,16 +349,51 @@ impl SandboxPolicy {
     }
 
     /// True when `path` is explicitly denied for writes (honors `*` patterns).
+    /// A top-level `.git`/`.loom` deny entry also protects nested repositories
+    /// and workflow directories inside the workspace, matching container and
+    /// search protections.
     pub fn is_write_denied(&self, path: &Path) -> bool {
-        path_matches_any(path, &self.deny_write_paths)
+        if path_matches_any(path, &self.deny_write_paths) {
+            return true;
+        }
+        let normalized = normalize_lexical(path);
+        let Ok(relative) = normalized.strip_prefix(normalize_lexical(&self.workspace_root)) else {
+            return false;
+        };
+        for protected in [".git", ".loom"] {
+            let root_entry = self.workspace_root.join(protected);
+            let opted_in = self
+                .deny_write_paths
+                .iter()
+                .any(|entry| normalize_lexical(entry) == normalize_lexical(&root_entry));
+            if !opted_in {
+                continue;
+            }
+            let matched = relative.components().any(|component| match component {
+                Component::Normal(part) => {
+                    if path_case_insensitive() {
+                        part.to_string_lossy().eq_ignore_ascii_case(protected)
+                    } else {
+                        part == protected
+                    }
+                }
+                _ => false,
+            });
+            if matched {
+                return true;
+            }
+        }
+        false
     }
 
-    /// True when `path` is inside `workspace_root` or `extra_read_paths`.
+    /// True when `path` is inside `workspace_root`, `extra_read_paths`, or a
+    /// writable extra path (writable paths must also be readable to edit).
     pub fn read_scope_contains(&self, path: &Path) -> bool {
         prefix_contains(&self.workspace_root, path)
             || self
                 .extra_read_paths
                 .iter()
+                .chain(self.extra_write_paths.iter())
                 .any(|root| prefix_contains(root, path))
     }
 
@@ -869,5 +904,38 @@ mod tests {
         let filtered = policy.filter_env(&BTreeMap::new(), &extra);
         assert!(filtered.contains_key("SAFE"));
         assert!(!filtered.contains_key("AWS_SECRET_ACCESS_KEY"));
+    }
+}
+
+#[cfg(test)]
+mod extra_write_read_scope_tests {
+    use super::*;
+
+    #[test]
+    fn extra_write_paths_are_readable() {
+        let policy =
+            SandboxPolicy::workspace_default("/tmp/ws").with_extra_write_path("/tmp/cache");
+        assert!(policy.check_read(Path::new("/tmp/cache/out.json")).is_ok());
+        assert!(policy.check_write(Path::new("/tmp/cache/out.json")).is_ok());
+        let policy = SandboxPolicy::read_only("/tmp/ws").with_extra_write_path("/tmp/cache");
+        assert!(policy.check_read(Path::new("/tmp/cache/out.json")).is_ok());
+        assert!(
+            policy
+                .check_write(Path::new("/tmp/cache/out.json"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn nested_git_and_loom_are_write_denied_when_workspace_entries_are_protected() {
+        let policy = SandboxPolicy::workspace_default("/tmp/ws");
+        assert!(policy.is_write_denied(Path::new("/tmp/ws/sub/.git/config")));
+        assert!(policy.is_write_denied(Path::new("/tmp/ws/a/b/.loom/state")));
+        assert!(!policy.is_write_denied(Path::new("/tmp/ws/sub/src/main.rs")));
+        let mut custom = policy.clone();
+        custom
+            .deny_write_paths
+            .retain(|entry| !entry.ends_with(".git") && !entry.ends_with(".loom"));
+        assert!(!custom.is_write_denied(Path::new("/tmp/ws/sub/.git/config")));
     }
 }

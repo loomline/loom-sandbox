@@ -1122,3 +1122,194 @@ async fn shutdown_cancels_pending_approval_connections() {
         .expect("shutdown must cancel pending approval connection");
     assert!(started.elapsed() < Duration::from_secs(1));
 }
+
+#[tokio::test]
+async fn connect_preserves_pipelined_bytes_sent_with_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let echo_port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 64];
+                if let Ok(n) = stream.read(&mut buf).await
+                    && n > 0
+                {
+                    let _ = stream.write_all(&buf[..n]).await;
+                }
+            });
+        }
+    });
+    let proxy = start(base_config(
+        dir.path(),
+        "connect-pipeline",
+        NetworkPolicy::Allowlist {
+            domains: vec!["127.0.0.1".into()],
+            dynamic_approval: false,
+        },
+    ))
+    .await;
+
+    let mut stream = TcpStream::connect(("127.0.0.1", proxy.port()))
+        .await
+        .unwrap();
+    let request = format!(
+        "CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\nHost: 127.0.0.1:{echo_port}\r\n\r\nPAYLOAD"
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    let mut head_buf = [0u8; 256];
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(!remaining.is_zero(), "timed out waiting for CONNECT echo");
+        let n = tokio::time::timeout(remaining, stream.read(&mut head_buf))
+            .await
+            .expect("read timeout")
+            .unwrap();
+        assert!(n > 0);
+        response.extend_from_slice(&head_buf[..n]);
+        if response.windows(7).any(|w| w == b"PAYLOAD") {
+            break;
+        }
+    }
+    let text = String::from_utf8_lossy(&response);
+    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+    assert!(text.ends_with("PAYLOAD"), "{text}");
+    proxy.shutdown();
+}
+
+#[tokio::test]
+async fn rewritten_responses_are_marked_connection_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok",
+                )
+                .await;
+        }
+    });
+    let proxy = start(base_config(
+        dir.path(),
+        "conn-close",
+        NetworkPolicy::Allowlist {
+            domains: vec!["127.0.0.1".into()],
+            dynamic_approval: false,
+        },
+    ))
+    .await;
+    let response = http_via_proxy(proxy.port(), &format!("127.0.0.1:{port}"), "", "").await;
+    assert!(response.contains("200 OK"), "{response}");
+    assert!(
+        response.to_ascii_lowercase().contains("connection: close"),
+        "{response}"
+    );
+    proxy.shutdown();
+}
+
+#[tokio::test]
+async fn socks5_plain_http_credentials_are_injected_and_redacted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (upstream_port, seen) = start_http_echo_server().await;
+    let store = CredentialStore::from_active(vec![ActiveCredential {
+        env_var: "API_KEY".into(),
+        placeholder: "loom_ph_token".into(),
+        real_value: "real-secret-value".into(),
+        allowed_hosts: vec!["127.0.0.1".into()],
+    }]);
+    let audit = Arc::new(AuditLog::new(dir.path(), "socks-creds"));
+    let policy = SandboxPolicy::workspace_default(std::env::temp_dir()).with_network(
+        NetworkPolicy::Allowlist {
+            domains: vec!["127.0.0.1".into()],
+            dynamic_approval: false,
+        },
+    );
+    let proxy = start(ProxyConfig::from_policy(
+        "socks-creds",
+        &policy,
+        audit,
+        store,
+        dir.path().join("socks-creds"),
+    ))
+    .await;
+
+    let mut stream = TcpStream::connect(("127.0.0.1", proxy.port()))
+        .await
+        .unwrap();
+    stream.write_all(&[5, 1, 0]).await.unwrap();
+    let mut reply = [0u8; 2];
+    stream.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply, [5, 0]);
+    let port_bytes = upstream_port.to_be_bytes();
+    stream
+        .write_all(&[5, 1, 0, 1, 127, 0, 0, 1, port_bytes[0], port_bytes[1]])
+        .await
+        .unwrap();
+    let mut connect_reply = [0u8; 10];
+    stream.read_exact(&mut connect_reply).await.unwrap();
+    assert_eq!(connect_reply[1], 0);
+    stream
+        .write_all(
+            b"GET /v1 HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer loom_ph_token\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response)).await;
+    let text = String::from_utf8_lossy(&response);
+    assert!(text.contains("200 OK"), "{text}");
+    assert!(!text.contains("real-secret-value"), "{text}");
+    assert!(text.contains("[REDACTED]"), "{text}");
+    let requests = seen.lock().await;
+    let sent = requests.last().expect("upstream request");
+    assert!(sent.contains("Bearer real-secret-value"), "{sent}");
+    proxy.shutdown();
+}
+
+#[tokio::test]
+async fn socks5_rejects_clients_that_do_not_offer_no_auth() {
+    let dir = tempfile::tempdir().unwrap();
+    let proxy = start(base_config(
+        dir.path(),
+        "socks-methods",
+        NetworkPolicy::Allowlist {
+            domains: vec!["127.0.0.1".into()],
+            dynamic_approval: false,
+        },
+    ))
+    .await;
+    let mut stream = TcpStream::connect(("127.0.0.1", proxy.port()))
+        .await
+        .unwrap();
+    stream.write_all(&[5, 1, 2]).await.unwrap();
+    let mut reply = [0u8; 2];
+    let _ = tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut reply)).await;
+    assert_eq!(reply, [5, 0xff]);
+    proxy.shutdown();
+}
+
+#[tokio::test]
+async fn plain_http_upstream_connect_failure_returns_bad_gateway() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let closed_port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let proxy = start(base_config(
+        dir.path(),
+        "bad-gateway",
+        NetworkPolicy::Allowlist {
+            domains: vec!["127.0.0.1".into()],
+            dynamic_approval: false,
+        },
+    ))
+    .await;
+    let response = http_via_proxy(proxy.port(), &format!("127.0.0.1:{closed_port}"), "", "").await;
+    assert!(response.contains("502 Bad Gateway"), "{response}");
+    proxy.shutdown();
+}

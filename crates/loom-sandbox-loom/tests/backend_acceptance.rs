@@ -666,3 +666,143 @@ async fn container_style_driver_routes_file_and_search_backends_through_driver()
     assert!(text.contains("sub/a.txt"), "{text}");
     session.destroy().await.unwrap();
 }
+
+#[tokio::test]
+async fn search_backend_honors_request_root_within_extra_read_scope() {
+    let ws = workspace();
+    let extra = workspace();
+    std::fs::write(ws.path().join("workspace.txt"), b"needle workspace").unwrap();
+    std::fs::write(extra.path().join("extra.txt"), b"needle extra").unwrap();
+    let policy = SandboxPolicy::workspace_default(ws.path())
+        .with_extra_read_path(extra.path().to_path_buf());
+    let backend = SandboxSearchBackend::new(policy);
+    let cancel = CancellationToken::new();
+
+    let result = backend
+        .glob(
+            GlobRequest {
+                root: extra.path().to_path_buf(),
+                pattern: "*.txt".into(),
+                path: None,
+            },
+            cancel.clone(),
+        )
+        .await;
+    let text = result
+        .content
+        .iter()
+        .map(|c| match c {
+            loom_core::ContentBlock::Text { text } => text.clone(),
+            _ => String::new(),
+        })
+        .collect::<String>();
+    assert!(text.contains("extra.txt"), "{text}");
+    assert!(!text.contains("workspace.txt"), "{text}");
+
+    let result = backend
+        .grep(
+            GrepRequest {
+                root: extra.path().to_path_buf(),
+                pattern: "needle".into(),
+                path: None,
+                glob: None,
+            },
+            cancel,
+        )
+        .await;
+    let text = result
+        .content
+        .iter()
+        .map(|c| match c {
+            loom_core::ContentBlock::Text { text } => text.clone(),
+            _ => String::new(),
+        })
+        .collect::<String>();
+    assert!(text.contains("needle extra"), "{text}");
+    assert!(!text.contains("needle workspace"), "{text}");
+}
+
+#[tokio::test]
+async fn fs_backend_can_read_extra_write_paths() {
+    let ws = workspace();
+    let extra = workspace();
+    let target = extra.path().join("cache.txt");
+    let policy = SandboxPolicy::workspace_default(ws.path())
+        .with_extra_write_path(extra.path().to_path_buf());
+    let backend = SandboxFsBackend::new(policy);
+    let cancel = CancellationToken::new();
+    backend
+        .write_atomic(
+            &target,
+            b"cached",
+            FsWriteOptions::new(ws.path(), "cache.txt"),
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        backend.read_bytes(&target, cancel).await.unwrap(),
+        b"cached"
+    );
+}
+
+#[tokio::test]
+async fn nested_git_writes_are_blocked_by_host_fs_backend() {
+    let ws = workspace();
+    std::fs::create_dir_all(ws.path().join("sub/.git/hooks")).unwrap();
+    let backend = SandboxFsBackend::new(SandboxPolicy::workspace_default(ws.path()));
+    let err = backend
+        .write_atomic(
+            &ws.path().join("sub/.git/hooks/pre-commit"),
+            b"x",
+            FsWriteOptions::new(ws.path(), "sub/.git/hooks/pre-commit"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("[sandbox-denied:write]"), "{err:?}");
+}
+
+#[tokio::test]
+async fn driver_search_backend_rejects_symlinked_search_root() {
+    let ws = workspace();
+    let state = workspace();
+    let driver = Arc::new(MockDriver::new().with_driver_filesystem(true));
+    let policy = SandboxPolicy::workspace_default(ws.path());
+    let session = loom_sandbox_loom::SandboxSession::start(
+        driver.clone(),
+        policy,
+        state.path(),
+        "driver-search-symlink",
+    )
+    .await
+    .unwrap();
+    let canonical_ws = std::fs::canonicalize(ws.path()).unwrap();
+    let link = canonical_ws.join("linkdir");
+    driver.seed_file("driver-search-symlink", canonical_ws.join("a.txt"), b"x");
+    driver.seed_symlink("driver-search-symlink", &link);
+    let search = session
+        .base_tools_config()
+        .search_backend
+        .expect("search backend");
+    let result = search
+        .glob(
+            GlobRequest {
+                root: ws.path().to_path_buf(),
+                pattern: "**/*.txt".into(),
+                path: Some("linkdir".into()),
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    let text = result
+        .content
+        .iter()
+        .map(|c| match c {
+            loom_core::ContentBlock::Text { text } => text.clone(),
+            _ => String::new(),
+        })
+        .collect::<String>();
+    assert!(text.contains("[sandbox-denied:read]"), "{text}");
+    session.destroy().await.unwrap();
+}

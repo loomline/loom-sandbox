@@ -634,3 +634,38 @@ async fn mode_off_cycle_restores_network_allowlist() {
     );
     session.destroy().await.unwrap();
 }
+
+#[tokio::test]
+async fn mode_off_cycle_preserves_custom_deny_paths() {
+    let ws = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let driver = Arc::new(MockDriver::new());
+    let custom_read = ws.path().join("private");
+    let custom_write = ws.path().join("readonly");
+    let policy = SandboxPolicy::workspace_default(ws.path())
+        .with_deny_read_path(custom_read.clone())
+        .with_deny_write_path(custom_write.clone());
+    let session = SandboxSession::start(driver, policy, state.path(), "mode-off-custom")
+        .await
+        .unwrap();
+    let original = session.policy();
+    assert!(original.deny_read_paths.len() > 2);
+    assert!(original.deny_write_paths.len() > 3);
+    session
+        .control()
+        .execute("mode off --confirm")
+        .await
+        .unwrap();
+    assert!(!session.policy().is_read_denied(&custom_read));
+    session
+        .control()
+        .execute("mode ws --confirm")
+        .await
+        .unwrap();
+    let restored = session.policy();
+    assert_eq!(restored.deny_read_paths, original.deny_read_paths);
+    assert_eq!(restored.deny_write_paths, original.deny_write_paths);
+    assert!(restored.check_read(&custom_read).is_err());
+    assert!(restored.check_write(&custom_write.join("x")).is_err());
+    session.destroy().await.unwrap();
+}
