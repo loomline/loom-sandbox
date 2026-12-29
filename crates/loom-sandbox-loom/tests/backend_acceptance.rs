@@ -441,6 +441,22 @@ async fn symlinks_inside_workspace_cannot_retarget_protected_paths() {
         assert!(!ws.path().join(".real_git/hooks/pre-commit").exists());
 
         let err = backend
+            .write_atomic(
+                &ws.path().join(".real_git/hooks/pre-commit"),
+                b"pwn",
+                FsWriteOptions::new(ws.path(), ".real_git/hooks/pre-commit"),
+                cancel.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("[sandbox-denied:write]"),
+            "resolved symlink target of a protected path must stay protected: {}",
+            err.message
+        );
+        assert!(!ws.path().join(".real_git/hooks/pre-commit").exists());
+
+        let err = backend
             .read_bytes(&ws.path().join("link.txt"), cancel.clone())
             .await
             .unwrap_err();
@@ -533,4 +549,75 @@ async fn shell_rejects_symlinked_workdir() {
         .await
         .unwrap_err();
     assert!(err.contains("[sandbox-denied:read]"), "{err}");
+}
+
+#[tokio::test]
+async fn container_style_driver_routes_file_and_search_backends_through_driver() {
+    let ws = workspace();
+    std::fs::create_dir_all(ws.path().join("sub")).unwrap();
+    let state = workspace();
+    let driver = Arc::new(MockDriver::new().with_driver_filesystem(true));
+    let policy = SandboxPolicy::workspace_default(ws.path());
+    let session = loom_sandbox_loom::SandboxSession::start(
+        driver.clone(),
+        policy,
+        state.path(),
+        "driver-fs-session",
+    )
+    .await
+    .unwrap();
+    let config = session.base_tools_config();
+    let file_backend = config.file_backend.clone().expect("file backend");
+    let target = ws.path().join("sub/a.txt");
+    file_backend
+        .write_atomic(
+            &target,
+            b"isolated-bytes",
+            FsWriteOptions::new(ws.path(), "sub/a.txt"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !target.exists(),
+        "container-style FS backend must not write the host workspace directly"
+    );
+    assert_eq!(
+        file_backend
+            .read_bytes(&target, CancellationToken::new())
+            .await
+            .unwrap(),
+        b"isolated-bytes"
+    );
+
+    let canonical_ws = std::fs::canonicalize(ws.path()).unwrap();
+    driver.seed_file(
+        "driver-fs-session",
+        canonical_ws.join("sub/found.txt"),
+        b"needle",
+    );
+    let search_backend = config.search_backend.clone().expect("search backend");
+    let result = search_backend
+        .glob(
+            GlobRequest {
+                root: ws.path().to_path_buf(),
+                pattern: "**/*.txt".into(),
+                path: None,
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    let text = result
+        .content
+        .iter()
+        .map(|c| match c {
+            loom_core::ContentBlock::Text { text } => text.clone(),
+            _ => String::new(),
+        })
+        .collect::<String>();
+    assert!(text.contains("sub/found.txt"), "{text}");
+    // MockDriver stores the seeded file in its isolated filesystem, so host
+    // search would have returned "No files found".
+    assert!(text.contains("sub/a.txt"), "{text}");
+    session.destroy().await.unwrap();
 }

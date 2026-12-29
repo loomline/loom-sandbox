@@ -42,9 +42,7 @@ fn request(tool: &str, arguments: serde_json::Value) -> PermissionRequest {
 fn overlay_auto_allows_safe_calls_and_preserves_guards() {
     let policy = SandboxPolicy::workspace_default("/tmp/ws");
     let overlay = SandboxPermissionOverlay::new(policy.clone());
-    let ask = PermissionDecision::Ask {
-        reason: "base ask".into(),
-    };
+    let ask = PermissionDecision::ask("base ask");
 
     let safe = request("bash", serde_json::json!({"command": "ls -la"}));
     assert_eq!(
@@ -99,7 +97,17 @@ fn overlay_auto_allows_safe_calls_and_preserves_guards() {
         serde_json::json!({"command": "echo hi", "escalate": true}),
     );
     match overlay.overlay(&escalate, ask.clone(), false) {
-        PermissionDecision::Ask { reason } => assert!(reason.contains("UNSANDBOXED")),
+        PermissionDecision::Ask {
+            reason,
+            approval_mode,
+            ..
+        } => {
+            assert!(reason.contains("UNSANDBOXED"));
+            assert!(
+                approval_mode.is_user_once(),
+                "escalation must be single-use"
+            );
+        }
         other => panic!("expected Ask, got {other:?}"),
     }
 
@@ -176,7 +184,8 @@ fn escalation_approvals_cannot_be_persisted_as_allow_always() {
 async fn sandbox_command_controls_modes_network_and_requires_confirmation() {
     let ws = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
-    let driver: Arc<dyn SandboxDriver> = Arc::new(MockDriver::new());
+    let mock = Arc::new(MockDriver::new());
+    let driver: Arc<dyn SandboxDriver> = mock.clone();
     let policy = SandboxPolicy::workspace_default(ws.path());
     let audit = Arc::new(AuditLog::new(state.path(), "control"));
     let stats = Arc::new(SandboxStats::new());
@@ -187,6 +196,8 @@ async fn sandbox_command_controls_modes_network_and_requires_confirmation() {
     assert!(status.contains("driver: mock"), "{status}");
     assert!(status.contains("mode: ws"), "{status}");
     assert!(status.contains("network: deny"), "{status}");
+    assert!(status.contains("read paths:"), "{status}");
+    assert!(status.contains("write paths:"), "{status}");
 
     // Destructive mode switches require confirmation; non-interactive fails closed.
     let err = control.execute("mode ro").await.unwrap_err();
@@ -205,6 +216,21 @@ async fn sandbox_command_controls_modes_network_and_requires_confirmation() {
     // Network allowlist management.
     control.execute("net allow example.com").await.unwrap();
     assert_eq!(control.allowed_domains(), vec!["example.com".to_string()]);
+    assert!(
+        matches!(
+            control.policy().network,
+            loom_sandbox_core::NetworkPolicy::Allowlist { .. }
+        ),
+        "net allow on a deny session must promote to an allowlist proxy policy"
+    );
+    assert!(matches!(
+        mock.session_policy("control").unwrap().network,
+        loom_sandbox_core::NetworkPolicy::Allowlist { .. }
+    ));
+    assert_eq!(
+        mock.network_allowlist("control"),
+        vec!["example.com".to_string()]
+    );
     let listed = control.execute("net list").await.unwrap();
     assert!(listed.contains("example.com"), "{listed}");
     control.execute("net revoke example.com").await.unwrap();
@@ -412,17 +438,24 @@ async fn shared_overlay_tracks_mode_switch_and_preserves_base_restrictions() {
     .unwrap();
     let overlay = session.permission_overlay();
     let safe = request("bash", serde_json::json!({"command": "ls"}));
-    let ask = PermissionDecision::Ask {
-        reason: "tool `bash` requires approval".into(),
-    };
+    let ask = PermissionDecision::ask("tool `bash` requires approval");
+    assert_eq!(
+        overlay.overlay(&safe, ask.clone(), false),
+        PermissionDecision::Allow
+    );
+    session.control().execute("strict on").await.unwrap();
+    assert!(matches!(
+        overlay.overlay(&safe, ask.clone(), false),
+        PermissionDecision::Ask { .. }
+    ));
+    assert!(session.control().execute("strict maybe").await.is_err());
+    session.control().execute("strict off").await.unwrap();
     assert_eq!(
         overlay.overlay(&safe, ask.clone(), false),
         PermissionDecision::Allow
     );
 
-    let dangerous_base = PermissionDecision::Ask {
-        reason: "dangerous command: raw disk write with dd".into(),
-    };
+    let dangerous_base = PermissionDecision::ask("dangerous command: raw disk write with dd");
     assert!(matches!(
         overlay.overlay(&safe, dangerous_base.clone(), false),
         PermissionDecision::Ask { .. }
@@ -440,7 +473,7 @@ async fn shared_overlay_tracks_mode_switch_and_preserves_base_restrictions() {
         hard_deny
     );
     match overlay.overlay(&escalate, ask.clone(), false) {
-        PermissionDecision::Ask { reason } => {
+        PermissionDecision::Ask { reason, .. } => {
             assert!(reason.contains("UNSANDBOXED"), "{reason}");
             assert!(reason.contains("echo hi"), "{reason}");
             assert!(reason.contains("/tmp"), "{reason}");
@@ -513,6 +546,28 @@ async fn mode_switch_restores_default_denies_and_network_allowlist() {
     assert_eq!(
         driver.network_allowlist("mode-normalize"),
         vec!["example.com".to_string()]
+    );
+    assert!(
+        session.policy().env.is_denied("ANTHROPIC_API_KEY"),
+        "normal modes must scrub host secrets"
+    );
+    session
+        .control()
+        .execute("mode off --confirm")
+        .await
+        .unwrap();
+    assert!(
+        !session.policy().env.is_denied("ANTHROPIC_API_KEY"),
+        "host-direct mode must expose the real host environment"
+    );
+    session
+        .control()
+        .execute("mode ws --confirm")
+        .await
+        .unwrap();
+    assert!(
+        session.policy().env.is_denied("ANTHROPIC_API_KEY"),
+        "switching back must restore host secret scrubbing"
     );
     session
         .control()

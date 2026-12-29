@@ -23,6 +23,7 @@ struct MockSession {
 pub struct MockDriver {
     available: bool,
     unavailable_reason: Option<String>,
+    filesystem_via_driver: bool,
     sessions: Mutex<HashMap<String, MockSession>>,
     network_allowlists: Mutex<HashMap<String, Vec<String>>>,
     scripted_exec: Mutex<VecDeque<Result<ExecOutcome, SandboxError>>>,
@@ -48,11 +49,18 @@ impl MockDriver {
         Self {
             available: true,
             unavailable_reason: None,
+            filesystem_via_driver: false,
             sessions: Mutex::new(HashMap::new()),
             network_allowlists: Mutex::new(HashMap::new()),
             scripted_exec: Mutex::new(VecDeque::new()),
             exec_calls: AtomicUsize::new(0),
         }
+    }
+
+    /// Mark this mock as owning an isolated filesystem (container-style driver).
+    pub fn with_driver_filesystem(mut self, enabled: bool) -> Self {
+        self.filesystem_via_driver = enabled;
+        self
     }
 
     /// Build a driver that fails closed for every `prepare_session` call.
@@ -132,6 +140,10 @@ impl MockDriver {
 impl SandboxDriver for MockDriver {
     fn name(&self) -> &'static str {
         "mock"
+    }
+
+    fn filesystem_via_driver(&self) -> bool {
+        self.filesystem_via_driver
     }
 
     async fn probe(&self) -> Result<(), SandboxError> {
@@ -465,6 +477,12 @@ pub fn glob_match(pattern: &str, candidate: &str) -> bool {
             b'*' => {
                 if pattern.get(1) == Some(&b'*') {
                     let rest = &pattern[2..];
+                    if rest.first() == Some(&b'/') && inner(&rest[1..], candidate) {
+                        return true;
+                    }
+                    if rest.is_empty() {
+                        return true;
+                    }
                     for index in 0..=candidate.len() {
                         if inner(rest, &candidate[index..]) {
                             return true;
@@ -600,5 +618,11 @@ mod tests {
             err.denial_prefix().as_deref(),
             Some("[sandbox-denied:read]")
         );
+    }
+    #[test]
+    fn globstar_matches_zero_directory_components() {
+        assert!(glob_match("**/*.txt", "hello.txt"));
+        assert!(glob_match("**/*.txt", "sub/hello.txt"));
+        assert!(!glob_match("**/*.txt", "hello.rs"));
     }
 }

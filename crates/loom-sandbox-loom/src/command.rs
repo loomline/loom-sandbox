@@ -1,6 +1,7 @@
 //! `/sandbox` slash-command handler and control surface.
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -8,15 +9,15 @@ use loom_core::{ErrorKind, LoomError, UserInputBroker};
 use loom_protocol::results::{CommandInfo, CommandKind, CommandOutputAction};
 use loom_runtime::{CommandContext, CommandExecutionOutcome, CommandSpec, RuntimeCommandHandler};
 use loom_sandbox_core::{
-    ApplyFilter, AuditLog, AuditRecord, NetworkPolicy, SandboxDriver, SandboxHandle, SandboxMode,
-    SandboxPolicy,
+    ApplyFilter, AuditLog, AuditRecord, EnvPolicy, NetworkPolicy, SandboxDriver, SandboxHandle,
+    SandboxMode, SandboxPolicy,
 };
 
 use crate::path_policy::SharedPolicy;
 use crate::stats::SandboxStats;
 
 const SANDBOX_COMMAND_DESCRIPTION: &str =
-    "Inspect and control the sandbox session (status, mode, net, audit, diff, apply)";
+    "Inspect and control the sandbox session (status, mode, strict, net, audit, diff, apply)";
 
 /// Shared control surface backing the `/sandbox` command.
 pub struct SandboxControl {
@@ -27,6 +28,8 @@ pub struct SandboxControl {
     audit: Arc<AuditLog>,
     domains: Mutex<BTreeSet<String>>,
     confirmation: Option<Arc<dyn UserInputBroker>>,
+    env_before_danger: Mutex<Option<(Vec<String>, Vec<String>)>>,
+    strict: Arc<AtomicBool>,
 }
 
 impl SandboxControl {
@@ -55,6 +58,8 @@ impl SandboxControl {
             audit,
             domains: Mutex::new(BTreeSet::new()),
             confirmation: None,
+            env_before_danger: Mutex::new(None),
+            strict: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -88,6 +93,14 @@ impl SandboxControl {
         self.driver.name()
     }
 
+    pub fn strict_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.strict)
+    }
+
+    pub fn is_strict(&self) -> bool {
+        self.strict.load(Ordering::Relaxed)
+    }
+
     /// Execute a `/sandbox ...` argument string and return the display output.
     pub fn stats(&self) -> Arc<SandboxStats> {
         Arc::clone(&self.stats)
@@ -103,6 +116,8 @@ impl SandboxControl {
             [] | ["status"] => Ok(self.status_text()),
             ["mode", mode] => self.set_mode(mode, explicit_confirm).await,
             ["mode"] => Err(invalid("usage: /sandbox mode <ro|ws|off>")),
+            ["strict", value] => self.set_strict(value).await,
+            ["strict"] => Err(invalid("usage: /sandbox strict <on|off>")),
             ["net", "allow", domain] => {
                 let domain = self.validate_domain(domain).map_err(invalid)?;
                 let inserted = self
@@ -159,7 +174,7 @@ impl SandboxControl {
             ["diff"] => self.diff().await,
             ["apply"] => self.apply(explicit_confirm).await,
             _ => Err(invalid(
-                "usage: /sandbox <status|mode|net|audit|diff|apply> [args]",
+                "usage: /sandbox <status|mode|strict|net|audit|diff|apply> [args]",
             )),
         }
     }
@@ -179,12 +194,50 @@ impl SandboxControl {
                 self.allowed_domains().join(", ")
             ),
         };
+        let read_paths = std::iter::once(policy.workspace_root.clone())
+            .chain(policy.extra_read_paths.iter().cloned())
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let write_paths = std::iter::once(policy.workspace_root.clone())
+            .chain(policy.extra_write_paths.iter().cloned())
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let deny_read = policy
+            .deny_read_paths
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let deny_write = policy
+            .deny_write_paths
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let proxy_state = if matches!(policy.network, NetworkPolicy::Allowlist { .. }) {
+            "active"
+        } else if policy.env.credentials.is_empty() {
+            "inactive: no bindings"
+        } else {
+            "inactive: network policy is not allowlist"
+        };
         format!(
-            "sandbox status\n  driver: {}\n  mount: {}\n  mode: {}\n  workspace: {}\n  network: {}\n  session allowlist: [{}]\n  credentials: {} binding(s) via host proxy\n  blocked: {}",
+            "sandbox status\n  driver: {}\n  mount: {}\n  mode: {}\n  permissions: {}\n  workspace: {}\n  read paths: [{}]\n  write paths: [{}]\n  deny read paths: [{}]\n  deny write paths: [{}]\n  network: {}\n  session allowlist: [{}]\n  credentials: {} binding(s) via host proxy ({proxy_state})\n  blocked: {}",
             self.driver.name(),
             policy.mount_mode.as_str(),
             policy.mode.as_str(),
+            if self.is_strict() {
+                "strict"
+            } else {
+                "permissive"
+            },
             policy.workspace_root.display(),
+            read_paths,
+            write_paths,
+            deny_read,
+            deny_write,
             network,
             self.allowed_domains().join(", "),
             policy.env.credentials.len(),
@@ -205,15 +258,69 @@ impl SandboxControl {
     }
 
     async fn sync_network_allowlist(&self) -> Result<(), LoomError> {
+        let policy = self.policy.snapshot();
+        if matches!(policy.network, NetworkPolicy::Deny) {
+            let mut next = policy.clone();
+            next.network = NetworkPolicy::Allowlist {
+                domains: Vec::new(),
+                dynamic_approval: false,
+            };
+            self.rebuild_session(next).await?;
+        }
         let handle = self.session_handle();
         let Some(handle) = handle else {
             return Ok(());
         };
         let domains = self.allowed_domains();
-        self.driver
-            .set_network_allowlist(&handle, &domains)
-            .await
-            .map_err(|err| LoomError::new(ErrorKind::ToolUnavailable, err.to_string()))
+        match self.driver.set_network_allowlist(&handle, &domains).await {
+            Ok(()) => Ok(()),
+            Err(_) if matches!(policy.network, NetworkPolicy::Allow) => Ok(()),
+            Err(err) => Err(LoomError::new(ErrorKind::ToolUnavailable, err.to_string())),
+        }
+    }
+
+    async fn restore_policy_session(&self, session_id: &str, old_policy: &SandboxPolicy) {
+        match self.driver.prepare_session(session_id, old_policy).await {
+            Ok(restored) => {
+                *self.handle.lock().expect("handle lock") = Some(restored.clone());
+                let _ = self.reapply_domains(&restored).await;
+            }
+            Err(_) => {
+                *self.handle.lock().expect("handle lock") = None;
+            }
+        }
+    }
+
+    async fn rebuild_session(&self, new_policy: SandboxPolicy) -> Result<(), LoomError> {
+        let old_policy = self.policy.snapshot();
+        if let Some(handle) = self.session_handle() {
+            self.driver
+                .destroy(&handle)
+                .await
+                .map_err(|err| LoomError::new(ErrorKind::Internal, err.to_string()))?;
+            match self
+                .driver
+                .prepare_session(&handle.session_id, &new_policy)
+                .await
+            {
+                Ok(new_handle) => {
+                    *self.handle.lock().expect("handle lock") = Some(new_handle.clone());
+                    if let Err(err) = self.reapply_domains(&new_handle).await {
+                        let _ = self.driver.destroy(&new_handle).await;
+                        self.restore_policy_session(&handle.session_id, &old_policy)
+                            .await;
+                        return Err(err);
+                    }
+                }
+                Err(err) => {
+                    self.restore_policy_session(&handle.session_id, &old_policy)
+                        .await;
+                    return Err(LoomError::new(ErrorKind::Internal, err.to_string()));
+                }
+            }
+        }
+        self.policy.set(new_policy);
+        Ok(())
     }
 
     async fn confirm(&self, prompt: &str, explicit_confirm: bool) -> Result<(), LoomError> {
@@ -240,6 +347,29 @@ impl SandboxControl {
         }
     }
 
+    async fn set_strict(&self, value: &str) -> Result<String, LoomError> {
+        let strict = match value.trim().to_ascii_lowercase().as_str() {
+            "on" | "true" | "1" | "strict" => true,
+            "off" | "false" | "0" | "default" | "permissive" => false,
+            _ => return Err(invalid("usage: /sandbox strict <on|off>")),
+        };
+        self.strict.store(strict, Ordering::Relaxed);
+        let state = if strict { "strict" } else { "permissive" };
+        let _ = self.audit.append(
+            AuditRecord::now(self.audit.session_id(), "permission_mode_changed")
+                .with_target(state)
+                .with_detail("sandbox permission overlay mode changed"),
+        );
+        Ok(format!(
+            "sandbox permissions switched to {state} ({})",
+            if strict {
+                "every tool call goes through default policy approval"
+            } else {
+                "routine sandboxed calls auto-allowed"
+            }
+        ))
+    }
+
     async fn set_mode(&self, mode: &str, explicit_confirm: bool) -> Result<String, LoomError> {
         let Some(parsed) = SandboxMode::parse(mode) else {
             return Err(invalid("usage: /sandbox mode <ro|ws|off>"));
@@ -258,57 +388,8 @@ impl SandboxControl {
             .await?;
         }
         let old_policy = self.policy.snapshot();
-        let new_policy = normalize_mode_policy(&old_policy, parsed);
-        let existing_handle = self.session_handle();
-        if let Some(handle) = existing_handle {
-            self.driver
-                .destroy(&handle)
-                .await
-                .map_err(|err| LoomError::new(ErrorKind::Internal, err.to_string()))?;
-            match self
-                .driver
-                .prepare_session(&handle.session_id, &new_policy)
-                .await
-            {
-                Ok(new_handle) => {
-                    *self.handle.lock().expect("handle lock") = Some(new_handle.clone());
-                    if let Err(err) = self.reapply_domains(&new_handle).await {
-                        let _ = self.driver.destroy(&new_handle).await;
-                        match self
-                            .driver
-                            .prepare_session(&handle.session_id, &old_policy)
-                            .await
-                        {
-                            Ok(restored) => {
-                                *self.handle.lock().expect("handle lock") = Some(restored.clone());
-                                let _ = self.reapply_domains(&restored).await;
-                            }
-                            Err(_) => {
-                                *self.handle.lock().expect("handle lock") = None;
-                            }
-                        }
-                        return Err(err);
-                    }
-                }
-                Err(err) => {
-                    match self
-                        .driver
-                        .prepare_session(&handle.session_id, &old_policy)
-                        .await
-                    {
-                        Ok(restored) => {
-                            *self.handle.lock().expect("handle lock") = Some(restored.clone());
-                            let _ = self.reapply_domains(&restored).await;
-                        }
-                        Err(_) => {
-                            *self.handle.lock().expect("handle lock") = None;
-                        }
-                    }
-                    return Err(LoomError::new(ErrorKind::Internal, err.to_string()));
-                }
-            }
-        }
-        self.policy.set(new_policy);
+        let new_policy = normalize_mode_policy(&old_policy, parsed, &self.env_before_danger);
+        self.rebuild_session(new_policy).await?;
         let detail = if parsed == SandboxMode::DangerFullAccess {
             "mode switched to off (unsandboxed host execution)".to_string()
         } else {
@@ -395,13 +476,42 @@ impl SandboxControl {
     }
 }
 
-fn normalize_mode_policy(policy: &SandboxPolicy, mode: SandboxMode) -> SandboxPolicy {
+fn normalize_mode_policy(
+    policy: &SandboxPolicy,
+    mode: SandboxMode,
+    env_before_danger: &Mutex<Option<(Vec<String>, Vec<String>)>>,
+) -> SandboxPolicy {
     let mut next = policy.clone();
     next.mode = mode;
     if mode == SandboxMode::DangerFullAccess {
+        if policy.mode != SandboxMode::DangerFullAccess
+            && let Ok(mut saved) = env_before_danger.lock()
+        {
+            *saved = Some((
+                policy.env.allow_vars.clone(),
+                policy.env.deny_patterns.clone(),
+            ));
+        }
         next.deny_read_paths.clear();
         next.deny_write_paths.clear();
+        // Host-direct mode must not silently scrub the real host environment.
+        next.env.allow_vars = vec!["*".to_string()];
+        next.env.deny_patterns.clear();
     } else {
+        if policy.mode == SandboxMode::DangerFullAccess {
+            let saved = env_before_danger
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .take();
+            if let Some((allow_vars, deny_patterns)) = saved {
+                next.env.allow_vars = allow_vars;
+                next.env.deny_patterns = deny_patterns;
+            } else {
+                let defaults = EnvPolicy::default();
+                next.env.allow_vars = defaults.allow_vars;
+                next.env.deny_patterns = defaults.deny_patterns;
+            }
+        }
         let defaults = SandboxPolicy::workspace_default(&next.workspace_root);
         for path in defaults.deny_read_paths {
             if !next.deny_read_paths.contains(&path) {
@@ -440,7 +550,7 @@ pub fn sandbox_command_spec(handler: Arc<dyn RuntimeCommandHandler>) -> CommandS
         description: SANDBOX_COMMAND_DESCRIPTION.to_string(),
         kind: CommandKind::Extension,
         source: Some("loom-sandbox".to_string()),
-        argument_hint: Some("<status|mode|net|audit|diff|apply>".to_string()),
+        argument_hint: Some("<status|mode|strict|net|audit|diff|apply>".to_string()),
         output_action: CommandOutputAction::Display,
         action: None,
         hidden: false,

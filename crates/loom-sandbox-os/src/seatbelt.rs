@@ -304,6 +304,7 @@ impl SandboxDriver for SeatbeltDriver {
                 env,
                 timeout,
                 max_output_bytes: session_policy.limits.max_output_bytes,
+                max_cpu_seconds: session_policy.limits.max_cpu_seconds,
                 max_memory_bytes: session_policy.limits.max_memory_bytes,
                 max_pids: session_policy.limits.max_pids,
             }
@@ -321,6 +322,7 @@ impl SandboxDriver for SeatbeltDriver {
                 env,
                 timeout,
                 max_output_bytes: session_policy.limits.max_output_bytes,
+                max_cpu_seconds: session_policy.limits.max_cpu_seconds,
                 max_memory_bytes: session_policy.limits.max_memory_bytes,
                 max_pids: session_policy.limits.max_pids,
             }
@@ -395,6 +397,23 @@ fn policy_env(
     env
 }
 
+/// Keep both the lexical entry and its resolved symlink target so a workspace
+/// symlink (for example `.git -> .real_git`) cannot retarget a protected path.
+fn expand_deny_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for path in paths {
+        let preserved = canonicalize_preserving_final(path);
+        let resolved = canonicalize_with_missing(path);
+        if !out.contains(&preserved) {
+            out.push(preserved);
+        }
+        if !out.contains(&resolved) {
+            out.push(resolved);
+        }
+    }
+    out
+}
+
 fn canonicalize_policy(policy: &SandboxPolicy) -> SandboxPolicy {
     let mut out = policy.clone();
     out.workspace_root = canonicalize_with_missing(&policy.workspace_root);
@@ -408,16 +427,8 @@ fn canonicalize_policy(policy: &SandboxPolicy) -> SandboxPolicy {
         .iter()
         .map(|p| canonicalize_with_missing(p))
         .collect();
-    out.deny_read_paths = policy
-        .deny_read_paths
-        .iter()
-        .map(|p| canonicalize_preserving_final(p))
-        .collect();
-    out.deny_write_paths = policy
-        .deny_write_paths
-        .iter()
-        .map(|p| canonicalize_preserving_final(p))
-        .collect();
+    out.deny_read_paths = expand_deny_paths(&policy.deny_read_paths);
+    out.deny_write_paths = expand_deny_paths(&policy.deny_write_paths);
     out
 }
 
@@ -430,11 +441,9 @@ fn path_literal(entry: &Path) -> String {
     format!("\"{}\"", escape_sbpl(&raw))
 }
 
-fn wildcard_regex(entry: &Path) -> Option<String> {
-    let raw = entry.to_string_lossy();
-    let prefix = raw.strip_suffix('*')?;
-    let mut escaped = String::with_capacity(prefix.len() * 2);
-    for ch in prefix.chars() {
+fn escape_regex_literal(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len() * 2);
+    for ch in text.chars() {
         if matches!(
             ch,
             '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' | '|'
@@ -443,8 +452,25 @@ fn wildcard_regex(entry: &Path) -> Option<String> {
         }
         escaped.push(ch);
     }
-    escaped = escaped.replace('"', "\\\"");
-    Some(format!("(regex #\"^{escaped}\")"))
+    escaped.replace('"', "\\\"")
+}
+
+fn wildcard_regex(entry: &Path) -> Option<String> {
+    let raw = entry.to_string_lossy();
+    let prefix = raw.strip_suffix('*')?;
+    let prefix = prefix.trim_end_matches('/');
+    let (parent, name_prefix) = match prefix.rsplit_once('/') {
+        Some((parent, name)) => (parent, name),
+        None => ("", prefix),
+    };
+    let escaped_parent = escape_regex_literal(parent);
+    let escaped_name = escape_regex_literal(name_prefix);
+    let pattern = if escaped_parent.is_empty() {
+        format!("^/?(.*/)?{escaped_name}")
+    } else {
+        format!("^{escaped_parent}/(.*/)?{escaped_name}")
+    };
+    Some(format!("(regex #\"{pattern}\")"))
 }
 
 /// Render the SBPL profile enforcing read/write/network policy for `policy`.

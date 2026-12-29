@@ -8,6 +8,7 @@ async-trait.workspace = true
 loom-core.workspace = true
 libc.workspace = true
 loom-sandbox-core.workspace = true
+regex.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]

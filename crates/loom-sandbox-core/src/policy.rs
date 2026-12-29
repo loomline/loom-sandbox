@@ -191,6 +191,7 @@ fn glob_match_upper(pattern: &str, value: &str) -> bool {
 #[serde(deny_unknown_fields)]
 pub struct CredentialBinding {
     pub env_var: String,
+    #[serde(default)]
     pub placeholder: String,
     pub allowed_hosts: Vec<String>,
 }
@@ -223,6 +224,7 @@ pub fn default_deny_env_patterns() -> Vec<String> {
 /// Resource ceilings applied to sandboxed commands and sessions.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ResourceLimits {
+    pub max_cpu_seconds: Option<u64>,
     pub max_memory_bytes: Option<u64>,
     pub max_pids: Option<u32>,
     pub max_output_bytes: Option<u64>,
@@ -302,6 +304,10 @@ impl SandboxPolicy {
         policy.network = NetworkPolicy::Allow;
         policy.deny_read_paths.clear();
         policy.deny_write_paths.clear();
+        // Host-direct mode must expose the real host environment; there is no
+        // credential proxy or sandbox process to scrub it for.
+        policy.env.allow_vars = vec!["*".to_string()];
+        policy.env.deny_patterns.clear();
         policy
     }
 
@@ -550,6 +556,71 @@ pub fn path_matches_any(path: &Path, denied: &[PathBuf]) -> bool {
     false
 }
 
+/// Existing filesystem entries beneath `entry`'s parent whose name matches a
+/// trailing-`*` denial entry (for example `<workspace>/.env*` matches nested
+/// `.env`/`.env.local` files anywhere under the workspace). Symlinked
+/// directories are never descended into.
+pub fn wildcard_matching_entries(entry: &Path) -> Vec<PathBuf> {
+    fn walk(dir: &Path, name_prefix: &str, out: &mut Vec<PathBuf>, depth: usize) {
+        if depth > 64 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let matches = if cfg!(any(target_os = "macos", target_os = "windows")) {
+                name.to_lowercase().starts_with(&name_prefix.to_lowercase())
+            } else {
+                name.starts_with(name_prefix)
+            };
+            if matches {
+                out.push(path);
+                continue;
+            }
+            if file_type.is_dir() && !file_type.is_symlink() {
+                walk(&path, name_prefix, out, depth + 1);
+            }
+        }
+    }
+
+    let raw = entry.to_string_lossy();
+    let Some(prefix_raw) = raw.strip_suffix('*') else {
+        return Vec::new();
+    };
+    if prefix_raw.is_empty() {
+        return Vec::new();
+    }
+    let (parent, name_prefix) = if prefix_raw.ends_with('/') {
+        (
+            PathBuf::from(prefix_raw.trim_end_matches('/')),
+            String::new(),
+        )
+    } else {
+        let prefix = Path::new(prefix_raw);
+        let Some(parent) = prefix.parent() else {
+            return Vec::new();
+        };
+        let Some(name_prefix) = prefix.file_name().and_then(|n| n.to_str()) else {
+            return Vec::new();
+        };
+        (parent.to_path_buf(), name_prefix.to_string())
+    };
+    if !parent.is_dir() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    walk(&parent, &name_prefix, &mut out, 0);
+    out.sort();
+    out
+}
+
 /// Redact common secret-bearing key/value pairs from a string before audit persistence.
 pub fn redact_secrets(text: &str) -> String {
     use std::sync::OnceLock;
@@ -727,6 +798,62 @@ mod tests {
         let policy = SandboxPolicy::workspace_default("/tmp/demo");
         assert!(policy.is_write_denied(Path::new("/tmp/demo/sub/.env")));
         assert!(policy.is_write_denied(Path::new("/tmp/demo/pkg/.env.local")));
+    }
+
+    #[test]
+    fn danger_full_access_passes_host_env_and_secret_vars() {
+        let policy = SandboxPolicy::danger_full_access("/tmp/demo");
+        let host = BTreeMap::from([
+            ("PATH".to_string(), "/usr/bin".to_string()),
+            (
+                "ANTHROPIC_API_KEY".to_string(),
+                "sk-live-secret".to_string(),
+            ),
+            ("CUSTOM_VAR".to_string(), "custom".to_string()),
+        ]);
+        assert!(!policy.env.is_denied("ANTHROPIC_API_KEY"));
+        let filtered = policy.env.filter_env(&host, &BTreeMap::new());
+        assert_eq!(
+            filtered.get("ANTHROPIC_API_KEY").map(String::as_str),
+            Some("sk-live-secret")
+        );
+        assert_eq!(
+            filtered.get("CUSTOM_VAR").map(String::as_str),
+            Some("custom")
+        );
+    }
+
+    #[test]
+    fn credential_binding_placeholder_is_optional_in_serde() {
+        let binding: CredentialBinding =
+            serde_json::from_str(r#"{"env_var":"API_KEY","allowed_hosts":["api.example.com"]}"#)
+                .unwrap();
+        assert_eq!(binding.env_var, "API_KEY");
+        assert!(binding.placeholder.is_empty());
+    }
+
+    #[test]
+    fn wildcard_matching_entries_finds_nested_env_files() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join("sub/deep")).unwrap();
+        std::fs::write(ws.path().join(".env"), b"a").unwrap();
+        std::fs::write(ws.path().join("sub/.env.local"), b"b").unwrap();
+        std::fs::write(ws.path().join("sub/deep/.envrc"), b"c").unwrap();
+        std::fs::write(ws.path().join("sub/keep.txt"), b"d").unwrap();
+        let matches = wildcard_matching_entries(&ws.path().join(".env*"));
+        assert!(matches.contains(&ws.path().join(".env")), "{matches:?}");
+        assert!(
+            matches.contains(&ws.path().join("sub/.env.local")),
+            "{matches:?}"
+        );
+        assert!(
+            matches.contains(&ws.path().join("sub/deep/.envrc")),
+            "{matches:?}"
+        );
+        assert!(
+            !matches.contains(&ws.path().join("sub/keep.txt")),
+            "{matches:?}"
+        );
     }
 
     #[test]

@@ -10,6 +10,7 @@ use loom_tools::BaseToolsConfig;
 use loom_ui_contract::UiDescriptor;
 
 use crate::command::{SandboxControl, sandbox_command_spec};
+use crate::driver_fs::{DriverFsBackend, DriverSearchBackend};
 use crate::path_policy::SharedPolicy;
 use crate::sandbox_fs::SandboxFsBackend;
 use crate::sandbox_search::SandboxSearchBackend;
@@ -124,6 +125,27 @@ impl SandboxSession {
     /// `loom-tools` configuration with policy-enforcing FS and search backends
     /// plus the sandboxed shell backend.
     pub fn base_tools_config(&self) -> BaseToolsConfig {
+        if self.driver.filesystem_via_driver() {
+            return BaseToolsConfig::new()
+                .with_workspace_confinement(true)
+                .with_file_backend(Arc::new(DriverFsBackend::new(
+                    Arc::clone(&self.driver),
+                    Arc::clone(&self.shell),
+                    self.policy.clone(),
+                    Some(Arc::clone(&self.audit)),
+                    Some(Arc::clone(&self.stats)),
+                    self.session_id.clone(),
+                )))
+                .with_search_backend(Arc::new(DriverSearchBackend::new(
+                    Arc::clone(&self.driver),
+                    Arc::clone(&self.shell),
+                    self.policy.clone(),
+                    Some(Arc::clone(&self.audit)),
+                    Some(Arc::clone(&self.stats)),
+                    self.session_id.clone(),
+                )))
+                .with_shell_backend(Arc::clone(&self.shell) as Arc<dyn loom_tools::ShellBackend>);
+        }
         BaseToolsConfig::new()
             .with_workspace_confinement(true)
             .with_file_backend(Arc::new(
@@ -141,6 +163,7 @@ impl SandboxSession {
 
     pub fn permission_overlay(&self) -> crate::permission::SandboxPermissionOverlay {
         crate::permission::SandboxPermissionOverlay::with_shared_policy(self.policy.clone())
+            .with_strict_flag(self.control.strict_flag())
             .with_audit(Arc::clone(&self.audit))
     }
 

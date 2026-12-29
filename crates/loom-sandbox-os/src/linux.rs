@@ -9,6 +9,7 @@ use loom_core::CancellationToken;
 use loom_sandbox_core::{
     ExecEvent, ExecOutcome, ExecSpec, NetworkPolicy, SandboxDriver, SandboxError, SandboxHandle,
     SandboxMode, SandboxPolicy, WorkspaceMountMode, effective_timeout, prefix_contains,
+    wildcard_matching_entries,
 };
 
 use crate::process::{
@@ -135,16 +136,8 @@ impl SandboxDriver for BubblewrapDriver {
             .iter()
             .map(|p| canonicalize_with_missing(p))
             .collect();
-        canonical_policy.deny_read_paths = policy
-            .deny_read_paths
-            .iter()
-            .map(|p| canonicalize_preserving_final(p))
-            .collect();
-        canonical_policy.deny_write_paths = policy
-            .deny_write_paths
-            .iter()
-            .map(|p| canonicalize_preserving_final(p))
-            .collect();
+        canonical_policy.deny_read_paths = expand_deny_paths(&policy.deny_read_paths);
+        canonical_policy.deny_write_paths = expand_deny_paths(&policy.deny_write_paths);
         let previous = {
             let mut guard = self
                 .sessions
@@ -234,6 +227,7 @@ impl SandboxDriver for BubblewrapDriver {
                 env,
                 timeout,
                 max_output_bytes: policy.limits.max_output_bytes,
+                max_cpu_seconds: policy.limits.max_cpu_seconds,
                 max_memory_bytes: policy.limits.max_memory_bytes,
                 max_pids: policy.limits.max_pids,
             }
@@ -249,6 +243,7 @@ impl SandboxDriver for BubblewrapDriver {
                 env,
                 timeout,
                 max_output_bytes: policy.limits.max_output_bytes,
+                max_cpu_seconds: policy.limits.max_cpu_seconds,
                 max_memory_bytes: policy.limits.max_memory_bytes,
                 max_pids: policy.limits.max_pids,
             }
@@ -276,6 +271,21 @@ impl SandboxDriver for BubblewrapDriver {
         }
         Ok(())
     }
+}
+
+fn expand_deny_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for path in paths {
+        let preserved = canonicalize_preserving_final(path);
+        let resolved = canonicalize_with_missing(path);
+        if !out.contains(&preserved) {
+            out.push(preserved);
+        }
+        if !out.contains(&resolved) {
+            out.push(resolved);
+        }
+    }
+    out
 }
 
 /// Build the `bwrap` argument list for `policy`.
@@ -346,8 +356,8 @@ pub fn build_bwrap_args(policy: &SandboxPolicy) -> Vec<String> {
     let mut read_masked: Vec<PathBuf> = Vec::new();
     for entry in &policy.deny_read_paths {
         let raw = entry.to_string_lossy();
-        if let Some(prefix) = raw.strip_suffix('*') {
-            for path in matching_siblings(Path::new(prefix)) {
+        if raw.ends_with('*') {
+            for path in wildcard_matching_entries(entry) {
                 if mounted(&path) {
                     push_read_mask(&mut args, &path);
                     read_masked.push(path);
@@ -369,8 +379,8 @@ pub fn build_bwrap_args(policy: &SandboxPolicy) -> Vec<String> {
     // Deny writes by read-only bind mounts on top of the writable workspace.
     for entry in &policy.deny_write_paths {
         let raw = entry.to_string_lossy();
-        if let Some(prefix) = raw.strip_suffix('*') {
-            for path in matching_siblings(Path::new(prefix)) {
+        if raw.ends_with('*') {
+            for path in wildcard_matching_entries(entry) {
                 if mounted(&path) && path.exists() && !already_read_masked(&path) {
                     args.push("--ro-bind".into());
                     args.push(path.to_string_lossy().into_owned());
@@ -414,25 +424,6 @@ fn push_read_mask(args: &mut Vec<String>, path: &Path) {
     }
 }
 
-fn matching_siblings(prefix: &Path) -> Vec<PathBuf> {
-    let (Some(parent), Some(name_prefix)) = (
-        prefix.parent(),
-        prefix.file_name().and_then(|name| name.to_str()),
-    ) else {
-        return Vec::new();
-    };
-    let Ok(entries) = std::fs::read_dir(parent) else {
-        return Vec::new();
-    };
-    let mut matches: Vec<PathBuf> = entries
-        .flatten()
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with(name_prefix))
-        .map(|entry| entry.path())
-        .collect();
-    matches.sort();
-    matches
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -472,6 +463,8 @@ mod tests {
         let ws = tempfile::tempdir().unwrap();
         fs::create_dir_all(ws.path().join(".git/hooks")).unwrap();
         fs::write(ws.path().join(".env.local"), b"TOKEN=x").unwrap();
+        fs::create_dir_all(ws.path().join("sub")).unwrap();
+        fs::write(ws.path().join("sub/.env.prod"), b"TOKEN=y").unwrap();
 
         let policy = SandboxPolicy::workspace_default(ws.path());
         let args = build_bwrap_args(&policy);
@@ -498,6 +491,14 @@ mod tests {
                 ws.path().join(".env.local").display()
             )),
             "{joined}"
+        );
+        assert!(
+            joined.contains(&format!(
+                "--ro-bind {} {}",
+                ws.path().join("sub/.env.prod").display(),
+                ws.path().join("sub/.env.prod").display()
+            )),
+            "nested .env must be masked: {joined}"
         );
     }
 

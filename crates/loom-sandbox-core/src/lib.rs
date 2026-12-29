@@ -23,4 +23,5 @@ pub use policy::{
     CredentialBinding, DenyKind, EnvPolicy, NetworkPolicy, ResourceLimits, SandboxMode,
     SandboxPolicy, WorkspaceMountMode, default_deny_env_patterns, effective_timeout,
     normalize_lexical, path_matches_any, prefix_contains, redact_secrets,
+    wildcard_matching_entries,
 };

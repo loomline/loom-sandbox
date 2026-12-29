@@ -18,6 +18,7 @@ pub(crate) struct SpawnedCommand {
     pub env: std::collections::BTreeMap<String, String>,
     pub timeout: Option<Duration>,
     pub max_output_bytes: Option<u64>,
+    pub max_cpu_seconds: Option<u64>,
     pub max_memory_bytes: Option<u64>,
     pub max_pids: Option<u32>,
 }
@@ -43,12 +44,22 @@ pub(crate) async fn run_command(
     cmd.process_group(0);
     #[cfg(unix)]
     {
+        let max_cpu_seconds = spec.max_cpu_seconds;
         let max_memory = spec.max_memory_bytes;
         let max_pids = spec.max_pids;
-        if max_memory.is_some() || max_pids.is_some() {
+        if max_cpu_seconds.is_some() || max_memory.is_some() || max_pids.is_some() {
             // SAFETY: only async-signal-safe libc setrlimit calls run in the child.
             unsafe {
                 cmd.pre_exec(move || {
+                    if let Some(seconds) = max_cpu_seconds {
+                        let limit = libc::rlimit {
+                            rlim_cur: seconds as libc::rlim_t,
+                            rlim_max: seconds as libc::rlim_t,
+                        };
+                        if libc::setrlimit(libc::RLIMIT_CPU, &limit) != 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                    }
                     if let Some(bytes) = max_memory {
                         let limit = libc::rlimit {
                             rlim_cur: bytes,
@@ -368,6 +379,7 @@ mod tests {
             env: std::collections::BTreeMap::new(),
             timeout: None,
             max_output_bytes: Some(4),
+            max_cpu_seconds: None,
             max_memory_bytes: None,
             max_pids: None,
         };
@@ -385,5 +397,36 @@ mod tests {
         .unwrap();
         assert_eq!(outcome.stdout, "abcd");
         assert_eq!(streamed, "abcd");
+    }
+    #[tokio::test]
+    async fn max_cpu_seconds_terminates_runaway_command() {
+        let spec = SpawnedCommand {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "while :; do :; done".into()],
+            workdir: std::env::temp_dir(),
+            env: std::collections::BTreeMap::new(),
+            timeout: Some(Duration::from_secs(5)),
+            max_output_bytes: None,
+            max_cpu_seconds: Some(1),
+            max_memory_bytes: None,
+            max_pids: None,
+        };
+        let mut sink = |_event: ExecEvent| {};
+        let outcome = run_command(
+            spec,
+            loom_core::CancellationToken::new(),
+            Arc::new(Mutex::new(Vec::new())),
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !outcome.timed_out,
+            "RLIMIT_CPU should terminate before wall-clock timeout: {outcome:?}"
+        );
+        assert!(
+            outcome.exit_code != Some(0) || outcome.signal.is_some(),
+            "runaway process must be killed by CPU limit: {outcome:?}"
+        );
     }
 }

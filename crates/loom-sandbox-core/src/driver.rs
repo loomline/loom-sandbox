@@ -151,6 +151,14 @@ pub struct ApplyFilter {
 pub trait SandboxDriver: Send + Sync {
     fn name(&self) -> &'static str;
 
+    /// Whether host file tools (`read`/`write`/`edit`/`glob`/`grep`) must be
+    /// routed through this driver instead of host-side policy backends. Native
+    /// OS drivers rely on the process sandbox plus host-side policy backends;
+    /// container/micro-VM drivers own an isolated filesystem and must set this.
+    fn filesystem_via_driver(&self) -> bool {
+        false
+    }
+
     /// Probe whether this driver can run on the current host.
     async fn probe(&self) -> Result<(), SandboxError> {
         Err(SandboxError::Unavailable(format!(

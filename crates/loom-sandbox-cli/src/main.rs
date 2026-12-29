@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use loom_core::CancellationToken;
 use loom_sandbox_container::{DockerDriver, OpenSandboxDriver};
 use loom_sandbox_core::{
@@ -14,6 +15,7 @@ use loom_sandbox_core::{
 };
 use loom_sandbox_loom::{SandboxShellBackend, SandboxStats};
 use loom_sandbox_os::{BubblewrapDriver, SeatbeltDriver};
+use loom_sandbox_proxy::{NetworkApprovalBroker, NetworkApprovalDecision, NetworkApprovalRequest};
 use loom_tools::shell::{ShellBackend, ShellExecOutput, ShellExecRequest};
 use serde::Deserialize;
 
@@ -400,20 +402,40 @@ fn exit_status_code(exit_code: Option<i32>, signal: Option<i32>) -> i32 {
     }
 }
 
+fn seatbelt_with_network(
+    state_dir: &Path,
+    interactive: bool,
+    broker: &Option<Arc<dyn NetworkApprovalBroker>>,
+) -> SeatbeltDriver {
+    let mut driver = SeatbeltDriver::new()
+        .with_state_dir(state_dir)
+        .with_interactive(interactive);
+    if let Some(broker) = broker {
+        driver = driver.with_approval_broker(Arc::clone(broker));
+    }
+    driver
+}
+
 /// Resolve a driver by name (`auto` probes seatbelt -> bwrap -> docker -> opensandbox).
 pub async fn resolve_driver(
     name: &str,
     state_dir: &Path,
 ) -> Result<Arc<dyn SandboxDriver>, SandboxError> {
+    resolve_driver_with_network(name, state_dir, false, None).await
+}
+
+/// Resolve a driver with an optional interactive network-approval channel.
+pub async fn resolve_driver_with_network(
+    name: &str,
+    state_dir: &Path,
+    interactive: bool,
+    broker: Option<Arc<dyn NetworkApprovalBroker>>,
+) -> Result<Arc<dyn SandboxDriver>, SandboxError> {
     match name {
         "auto" => {
             let mut failures = Vec::new();
             let candidates: Vec<Arc<dyn SandboxDriver>> = vec![
-                Arc::new(
-                    SeatbeltDriver::new()
-                        .with_state_dir(state_dir)
-                        .with_interactive(false),
-                ),
+                Arc::new(seatbelt_with_network(state_dir, interactive, &broker)),
                 Arc::new(BubblewrapDriver::new()),
                 Arc::new(DockerDriver::new().with_state_dir(state_dir)),
                 Arc::new(OpenSandboxDriver),
@@ -430,7 +452,7 @@ pub async fn resolve_driver(
             )))
         }
         "seatbelt" => {
-            let driver = SeatbeltDriver::new().with_state_dir(state_dir);
+            let driver = seatbelt_with_network(state_dir, interactive, &broker);
             driver.probe().await?;
             Ok(Arc::new(driver))
         }
@@ -452,6 +474,59 @@ pub async fn resolve_driver(
         other => Err(SandboxError::Unavailable(format!(
             "unknown sandbox driver: {other}"
         ))),
+    }
+}
+
+/// Interactive terminal broker for dynamic outbound-domain approval. Any
+/// non-interactive invocation or unrecognized answer fails closed as `Deny`.
+#[derive(Debug, Default)]
+struct TerminalNetworkBroker;
+
+#[async_trait]
+impl NetworkApprovalBroker for TerminalNetworkBroker {
+    async fn request_approval(
+        &self,
+        request: NetworkApprovalRequest,
+    ) -> Result<NetworkApprovalDecision, String> {
+        tokio::task::spawn_blocking(move || prompt_terminal(request))
+            .await
+            .map_err(|err| format!("approval prompt task failed: {err}"))?
+    }
+}
+
+fn prompt_terminal(request: NetworkApprovalRequest) -> Result<NetworkApprovalDecision, String> {
+    use std::io::{BufRead, IsTerminal, Write};
+    if !std::io::stdin().is_terminal() {
+        return Ok(NetworkApprovalDecision::Deny);
+    }
+    let mut stderr = std::io::stderr().lock();
+    writeln!(
+        stderr,
+        "[sandbox] Allow outbound connection to {}:{}?",
+        request.host, request.port
+    )
+    .map_err(|err| err.to_string())?;
+    write!(
+        stderr,
+        "Choose [1] Allow once, [2] Allow for session, [3] Deny (default deny): "
+    )
+    .map_err(|err| err.to_string())?;
+    stderr.flush().map_err(|err| err.to_string())?;
+    let mut line = String::new();
+    std::io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .map_err(|err| err.to_string())?;
+    Ok(parse_terminal_decision(&line))
+}
+
+fn parse_terminal_decision(answer: &str) -> NetworkApprovalDecision {
+    match answer.trim().to_ascii_lowercase().as_str() {
+        "1" | "allow once" | "once" | "allow_once" => NetworkApprovalDecision::AllowOnce,
+        "2" | "allow for session" | "session" | "allow_session" => {
+            NetworkApprovalDecision::AllowSession
+        }
+        _ => NetworkApprovalDecision::Deny,
     }
 }
 
@@ -487,13 +562,23 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let driver = match resolve_driver(&config.driver, &config.state_dir).await {
-        Ok(driver) => driver,
-        Err(err) => {
-            eprintln!("loom-sandbox: {err}");
-            return ExitCode::from(1);
-        }
+    let interactive =
+        config.dynamic_approval && std::io::IsTerminal::is_terminal(&std::io::stdin());
+    let broker: Option<Arc<dyn NetworkApprovalBroker>> = if interactive {
+        Some(Arc::new(TerminalNetworkBroker))
+    } else {
+        None
     };
+    let driver =
+        match resolve_driver_with_network(&config.driver, &config.state_dir, interactive, broker)
+            .await
+        {
+            Ok(driver) => driver,
+            Err(err) => {
+                eprintln!("loom-sandbox: {err}");
+                return ExitCode::from(1);
+            }
+        };
     let policy = config.policy();
     let session_id = format!(
         "cli-{}-{}",
@@ -807,6 +892,7 @@ credentials = [{ env_var = "OPENAI_API_KEY", placeholder = "ph", allowed_hosts =
         )
         .unwrap();
         assert!(matches!(parsed.policy().network, NetworkPolicy::Allow));
+        assert!(!parsed.policy().env.is_denied("ANTHROPIC_API_KEY"));
         let parsed = parse_config(
             &args(&[
                 "--sandbox-mode",
@@ -821,6 +907,26 @@ credentials = [{ env_var = "OPENAI_API_KEY", placeholder = "ph", allowed_hosts =
         )
         .unwrap();
         assert!(matches!(parsed.policy().network, NetworkPolicy::Deny));
+    }
+
+    #[test]
+    fn terminal_network_decisions_fail_closed() {
+        assert_eq!(
+            parse_terminal_decision("1"),
+            NetworkApprovalDecision::AllowOnce
+        );
+        assert_eq!(
+            parse_terminal_decision(" Account "),
+            NetworkApprovalDecision::Deny
+        );
+        assert_eq!(
+            parse_terminal_decision("2\n"),
+            NetworkApprovalDecision::AllowSession
+        );
+        assert_eq!(
+            parse_terminal_decision("yes"),
+            NetworkApprovalDecision::Deny
+        );
     }
 
     #[test]

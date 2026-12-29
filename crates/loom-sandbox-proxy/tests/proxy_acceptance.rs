@@ -743,3 +743,215 @@ async fn redaction_prefers_longer_secret_values() {
     let redacted = store.redact("value=abcdef");
     assert_eq!(redacted, "value=[REDACTED]");
 }
+
+async fn start_chunked_server() -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let chunk1 = b"prefix real-sec";
+            let chunk2 = b"ret-value suffix";
+            let body = format!(
+                "{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                chunk1.len(),
+                String::from_utf8_lossy(chunk1),
+                chunk2.len(),
+                String::from_utf8_lossy(chunk2)
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{body}"
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+    port
+}
+
+fn decode_chunked_body(body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut rest = body;
+    while let Some(pos) = rest.windows(2).position(|w| w == b"\r\n") {
+        let size_text = String::from_utf8_lossy(&rest[..pos]);
+        let size =
+            usize::from_str_radix(size_text.split(';').next().unwrap().trim(), 16).unwrap_or(0);
+        rest = &rest[pos + 2..];
+        if size == 0 || rest.len() < size {
+            break;
+        }
+        out.extend_from_slice(&rest[..size]);
+        rest = &rest[size..];
+        if rest.starts_with(b"\r\n") {
+            rest = &rest[2..];
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn chunked_response_redaction_survives_chunk_boundaries_and_reframes() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream_port = start_chunked_server().await;
+    let store = CredentialStore::from_active(vec![ActiveCredential {
+        env_var: "API_KEY".into(),
+        placeholder: "loom_ph_token".into(),
+        real_value: "real-secret-value".into(),
+        allowed_hosts: vec!["127.0.0.1".into()],
+    }]);
+    let audit = Arc::new(AuditLog::new(dir.path(), "chunked"));
+    let policy = SandboxPolicy::workspace_default(std::env::temp_dir()).with_network(
+        NetworkPolicy::Allowlist {
+            domains: vec!["127.0.0.1".into()],
+            dynamic_approval: false,
+        },
+    );
+    let proxy = start(ProxyConfig::from_policy(
+        "chunked",
+        &policy,
+        audit,
+        store,
+        dir.path().join("chunked"),
+    ))
+    .await;
+    let response = http_via_proxy(
+        proxy.port(),
+        &format!("127.0.0.1:{upstream_port}"),
+        "",
+        "hi",
+    )
+    .await;
+    let raw = response.as_bytes();
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = String::from_utf8_lossy(&raw[..split]);
+    let body_raw = &raw[split + 4..];
+    let body = if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        decode_chunked_body(body_raw)
+    } else {
+        body_raw.to_vec()
+    };
+    let body_text = String::from_utf8_lossy(&body);
+    assert_eq!(body_text, "prefix [REDACTED] suffix", "head={head}");
+    assert!(!response.contains("real-secret-value"), "{response}");
+    assert!(
+        head.to_ascii_lowercase().contains("content-length"),
+        "reframed response must declare Content-Length: {head}"
+    );
+    proxy.shutdown();
+}
+
+#[tokio::test]
+async fn compressed_responses_fail_closed_and_accept_encoding_is_stripped() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let upstream_port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(std::sync::Mutex::new(String::new()));
+    let seen_clone = Arc::clone(&seen);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            *seen_clone.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let body = b"compressed-real-secret-value";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                String::from_utf8_lossy(body)
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+    let store = CredentialStore::from_active(vec![ActiveCredential {
+        env_var: "API_KEY".into(),
+        placeholder: "loom_ph_token".into(),
+        real_value: "real-secret-value".into(),
+        allowed_hosts: vec!["127.0.0.1".into()],
+    }]);
+    let audit = Arc::new(AuditLog::new(dir.path(), "gzip"));
+    let policy = SandboxPolicy::workspace_default(std::env::temp_dir()).with_network(
+        NetworkPolicy::Allowlist {
+            domains: vec!["127.0.0.1".into()],
+            dynamic_approval: false,
+        },
+    );
+    let proxy = start(ProxyConfig::from_policy(
+        "gzip",
+        &policy,
+        audit,
+        store,
+        dir.path().join("gzip"),
+    ))
+    .await;
+    let response = http_via_proxy(
+        proxy.port(),
+        &format!("127.0.0.1:{upstream_port}"),
+        "Accept-Encoding: gzip, br\r\n",
+        "hi",
+    )
+    .await;
+    assert!(
+        !response.contains("compressed-real-secret-value"),
+        "compressed response must not leak through: {response}"
+    );
+    assert!(
+        response.contains("502 Bad Gateway"),
+        "unsupported encoded response must fail closed: {response}"
+    );
+    let request = seen.lock().unwrap().clone();
+    assert!(
+        !request.to_ascii_lowercase().contains("accept-encoding"),
+        "proxy must strip Accept-Encoding: {request}"
+    );
+    proxy.shutdown();
+}
+
+#[tokio::test]
+async fn placeholder_in_request_path_is_injected_and_redacted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (upstream_port, seen) = start_http_echo_server().await;
+    let target = format!("127.0.0.1:{upstream_port}");
+    let store = CredentialStore::from_active(vec![ActiveCredential {
+        env_var: "API_KEY".into(),
+        placeholder: "loom_ph_token".into(),
+        real_value: "real-secret-value".into(),
+        allowed_hosts: vec!["127.0.0.1".into()],
+    }]);
+    let audit = Arc::new(AuditLog::new(dir.path(), "path"));
+    let policy = SandboxPolicy::workspace_default(std::env::temp_dir()).with_network(
+        NetworkPolicy::Allowlist {
+            domains: vec!["127.0.0.1".into()],
+            dynamic_approval: false,
+        },
+    );
+    let proxy = start(ProxyConfig::from_policy(
+        "path",
+        &policy,
+        audit,
+        store,
+        dir.path().join("path"),
+    ))
+    .await;
+    let mut stream = TcpStream::connect(("127.0.0.1", proxy.port()))
+        .await
+        .unwrap();
+    let request =
+        format!("GET http://{target}/q?token=loom_ph_token HTTP/1.1\r\nHost: {target}\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response)).await;
+    let text = String::from_utf8_lossy(&response);
+    assert!(!text.contains("real-secret-value"), "{text}");
+    assert!(text.contains("[REDACTED]"), "{text}");
+    let requests = seen.lock().await;
+    let sent = requests.last().expect("upstream request");
+    assert!(
+        sent.contains("token=real-secret-value"),
+        "path placeholder must be injected: {sent}"
+    );
+    proxy.shutdown();
+}

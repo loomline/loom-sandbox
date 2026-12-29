@@ -1,8 +1,9 @@
 //! Sandbox-aware permission overlay and unsandboxed escalation guards.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use loom_core::{PermissionDecision, PermissionRequest};
+use loom_core::{ApprovalMode, PermissionDecision, PermissionRequest};
 use loom_runtime::PermissionOverlay;
 use loom_sandbox_core::{
     AuditLog, AuditRecord, DenyKind, NetworkPolicy, SandboxMode, SandboxPolicy, normalize_lexical,
@@ -129,6 +130,7 @@ fn targets_protected_path(policy: &SandboxPolicy, request: &PermissionRequest) -
 pub struct SandboxPermissionOverlay {
     policy: SharedPolicy,
     strict: bool,
+    strict_flag: Option<Arc<AtomicBool>>,
     audit: Option<Arc<AuditLog>>,
 }
 
@@ -141,6 +143,7 @@ impl SandboxPermissionOverlay {
         Self {
             policy,
             strict: false,
+            strict_flag: None,
             audit: None,
         }
     }
@@ -152,13 +155,22 @@ impl SandboxPermissionOverlay {
         self
     }
 
+    /// Share a live strict-mode toggle with `/sandbox strict` control state.
+    pub fn with_strict_flag(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.strict_flag = Some(flag);
+        self
+    }
+
     pub fn with_audit(mut self, audit: Arc<AuditLog>) -> Self {
         self.audit = Some(audit);
         self
     }
 
     pub fn is_strict(&self) -> bool {
-        self.strict
+        self.strict_flag
+            .as_ref()
+            .map(|flag| flag.load(Ordering::Relaxed))
+            .unwrap_or(self.strict)
     }
 
     pub fn policy(&self) -> SandboxPolicy {
@@ -166,7 +178,7 @@ impl SandboxPermissionOverlay {
     }
 
     fn auto_allow_eligible(&self, policy: &SandboxPolicy) -> bool {
-        !self.strict
+        !self.is_strict()
             && policy.mode == SandboxMode::WorkspaceWrite
             && !matches!(policy.network, NetworkPolicy::Allow)
     }
@@ -209,7 +221,7 @@ impl PermissionOverlay for SandboxPermissionOverlay {
                         .with_detail(reason.clone()),
                 );
             }
-            return PermissionDecision::Ask { reason };
+            return PermissionDecision::ask_with_mode(reason, ApprovalMode::UserOnce);
         }
         if base_has_matching_rule {
             return base;
@@ -219,13 +231,28 @@ impl PermissionOverlay for SandboxPermissionOverlay {
             PermissionDecision::Deny { .. }
             | PermissionDecision::UserRejected { .. }
             | PermissionDecision::TimedOut { .. } => base,
-            PermissionDecision::Ask { reason } => {
+            PermissionDecision::Ask {
+                reason,
+                approval_mode,
+                execution_scope,
+                execution_scope_label,
+            } => {
+                let ask = PermissionDecision::Ask {
+                    reason,
+                    approval_mode,
+                    execution_scope,
+                    execution_scope_label,
+                };
+                let reason = match &ask {
+                    PermissionDecision::Ask { reason, .. } => reason.as_str(),
+                    _ => unreachable!("ask was just constructed"),
+                };
                 let policy = self.policy.snapshot();
                 if !self.auto_allow_eligible(&policy) {
-                    return PermissionDecision::Ask { reason };
+                    return ask;
                 }
-                if base_reason_is_restriction(&reason) {
-                    return PermissionDecision::Ask { reason };
+                if base_reason_is_restriction(reason) {
+                    return ask;
                 }
                 let safe_tool = matches!(
                     request.tool_name.as_str(),
@@ -235,7 +262,7 @@ impl PermissionOverlay for SandboxPermissionOverlay {
                     || is_dangerous_bash(request)
                     || targets_protected_path(&policy, request)
                 {
-                    return PermissionDecision::Ask { reason };
+                    return ask;
                 }
                 if request.tool_name == "read"
                     && request
@@ -245,7 +272,7 @@ impl PermissionOverlay for SandboxPermissionOverlay {
                         .and_then(|v| v.as_str())
                         .is_some_and(|p| policy.is_read_denied(std::path::Path::new(p)))
                 {
-                    return PermissionDecision::Ask { reason };
+                    return ask;
                 }
                 PermissionDecision::Allow
             }

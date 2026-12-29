@@ -67,16 +67,8 @@ impl SandboxPathPolicy {
             .iter()
             .map(|p| canonicalize_with_missing(p))
             .collect();
-        policy.deny_read_paths = policy
-            .deny_read_paths
-            .iter()
-            .map(|p| canonicalize_preserving_final(p))
-            .collect();
-        policy.deny_write_paths = policy
-            .deny_write_paths
-            .iter()
-            .map(|p| canonicalize_preserving_final(p))
-            .collect();
+        policy.deny_read_paths = expand_deny_paths(&policy.deny_read_paths);
+        policy.deny_write_paths = expand_deny_paths(&policy.deny_write_paths);
         Self {
             policy,
             original_workspace_root,
@@ -199,6 +191,24 @@ impl SandboxPathPolicy {
         // Also honor deny entries directly against the caller's raw path.
         path_matches_any(path, &self.policy.deny_read_paths)
     }
+}
+
+/// Keep both the lexical deny entry and its resolved symlink target so a
+/// workspace symlink (for example `.git -> .real_git`) cannot retarget a
+/// protected path.
+fn expand_deny_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for path in paths {
+        let preserved = canonicalize_preserving_final(path);
+        let resolved = canonicalize_with_missing(path);
+        if !out.contains(&preserved) {
+            out.push(preserved);
+        }
+        if !out.contains(&resolved) {
+            out.push(resolved);
+        }
+    }
+    out
 }
 
 /// Canonicalize the parent of `path` while preserving the final component

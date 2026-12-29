@@ -4,6 +4,7 @@
 
 pub mod approval;
 pub mod command;
+pub mod driver_fs;
 pub mod network_bridge;
 pub mod path_policy;
 pub mod permission;
@@ -17,6 +18,7 @@ pub mod ui;
 
 pub use approval::{SandboxApprovalRecorder, requires_single_approval};
 pub use command::{SandboxControl, sandbox_command_spec};
+pub use driver_fs::{DriverFsBackend, DriverSearchBackend};
 pub use network_bridge::UserInputNetworkBroker;
 pub use path_policy::{
     SandboxPathPolicy, SharedPolicy, canonicalize_preserving_final, canonicalize_with_missing,

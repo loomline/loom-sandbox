@@ -488,9 +488,12 @@ async fn handle_http(mut client: TcpStream, state: Arc<ProxyState>) -> Result<()
         .map_err(|err| SandboxError::execution(format!("write upstream: {err}")))?;
     upstream.flush().await.ok();
     let response = read_to_end_timeout(&mut upstream).await;
-    let response = redact_http_response(&response, &state.credentials);
+    let Some(rewritten) = rewrite_http_response(&response, &state.credentials) else {
+        let _ = client.write_all(BAD_GATEWAY_RESPONSE).await;
+        return Ok(());
+    };
     client
-        .write_all(&response)
+        .write_all(&rewritten)
         .await
         .map_err(|err| SandboxError::execution(format!("write client: {err}")))?;
     client.flush().await.ok();
@@ -546,9 +549,13 @@ async fn mitm_https(
         .map_err(|err| SandboxError::execution(format!("write upstream TLS: {err}")))?;
     upstream_tls.flush().await.ok();
     let response = read_to_end_timeout(&mut upstream_tls).await;
-    let redacted = redact_http_response(&response, &state.credentials);
+    let Some(rewritten) = rewrite_http_response(&response, &state.credentials) else {
+        let _ = tls_client.write_all(BAD_GATEWAY_RESPONSE).await;
+        tls_client.shutdown().await.ok();
+        return Ok(());
+    };
     tls_client
-        .write_all(&redacted)
+        .write_all(&rewritten)
         .await
         .map_err(|err| SandboxError::execution(format!("write client TLS: {err}")))?;
     tls_client.flush().await.ok();
@@ -759,34 +766,126 @@ fn host_header_value(host: &str, port: u16, default_port: u16) -> String {
     }
 }
 
-fn redact_http_response(response: &[u8], credentials: &CredentialStore) -> Vec<u8> {
+const BAD_GATEWAY_RESPONSE: &[u8] =
+    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+fn find_crlf(bytes: &[u8]) -> Option<usize> {
+    bytes.windows(2).position(|window| window == b"\r\n")
+}
+
+fn decode_chunked_body(body: &[u8]) -> Option<Vec<u8>> {
+    let mut rest = body;
+    let mut out = Vec::new();
+    loop {
+        let line_end = find_crlf(rest)?;
+        let size_line = std::str::from_utf8(&rest[..line_end]).ok()?;
+        let size_text = size_line.split(';').next()?.trim();
+        if size_text.is_empty() || !size_text.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let size = usize::from_str_radix(size_text, 16).ok()?;
+        rest = &rest[line_end + 2..];
+        if size == 0 {
+            // Consume optional trailers until the terminating empty line.
+            loop {
+                if rest.starts_with(b"\r\n") {
+                    return Some(out);
+                }
+                let trailer_end = find_crlf(rest)?;
+                rest = &rest[trailer_end + 2..];
+            }
+        }
+        if size > MAX_BODY_BYTES || rest.len() < size + 2 {
+            return None;
+        }
+        out.extend_from_slice(&rest[..size]);
+        rest = &rest[size..];
+        if !rest.starts_with(b"\r\n") {
+            return None;
+        }
+        rest = &rest[2..];
+    }
+}
+
+/// Rewrite an upstream response so credentials can never be echoed back:
+/// decode chunked framing, redact headers and body, refuse unsupported content
+/// encodings when credentials are configured, and emit exact Content-Length.
+fn rewrite_http_response(response: &[u8], credentials: &CredentialStore) -> Option<Vec<u8>> {
     let Some(pos) = response.windows(4).position(|window| window == b"\r\n\r\n") else {
-        return credentials.redact_bytes(response);
+        return Some(credentials.redact_bytes(response));
     };
     let body_start = pos + 4;
     let head = String::from_utf8_lossy(&response[..pos]);
-    let redacted_heads = credentials.redact(&head);
-    let mut head_bytes = Vec::new();
-    for line in redacted_heads.split("\r\n") {
-        if let Some((key, _)) = line.split_once(':')
-            && key.trim().eq_ignore_ascii_case("content-length")
-        {
+    let mut lines = head.lines();
+    let status_line = lines.next().unwrap_or("HTTP/1.1 200 OK");
+    let mut headers: Vec<(String, String)> = Vec::new();
+    let mut chunked = false;
+    let mut unsupported_transfer_encoding = false;
+    let mut had_content_length = false;
+    for line in lines {
+        if line.is_empty() {
             continue;
         }
-        head_bytes.extend_from_slice(line.as_bytes());
-        head_bytes.extend_from_slice(b"\r\n");
+        let Some((key, value)) = line.split_once(':') else {
+            headers.push((String::new(), credentials.redact(line)));
+            continue;
+        };
+        let key_trim = key.trim();
+        if key_trim.eq_ignore_ascii_case("content-length") {
+            had_content_length = true;
+            continue;
+        }
+        if key_trim.eq_ignore_ascii_case("transfer-encoding") {
+            for part in value.split(',') {
+                let part = part.trim();
+                if part.eq_ignore_ascii_case("chunked") {
+                    chunked = true;
+                } else if !part.is_empty() && !part.eq_ignore_ascii_case("identity") {
+                    unsupported_transfer_encoding = true;
+                }
+            }
+            continue;
+        }
+        if key_trim.eq_ignore_ascii_case("content-encoding") {
+            let is_identity = value
+                .split(',')
+                .all(|part| part.trim().is_empty() || part.trim().eq_ignore_ascii_case("identity"));
+            if !is_identity && !credentials.is_empty() {
+                // Encoded bodies cannot be reliably redacted or rewritten.
+                return None;
+            }
+        }
+        headers.push((key_trim.to_string(), credentials.redact(value.trim())));
     }
-    let body = credentials.redact_bytes(&response[body_start..]);
-    let had_content_length = head.lines().any(|line| {
-        line.split_once(':')
-            .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case("content-length"))
-    });
-    if had_content_length {
-        head_bytes.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
+    if unsupported_transfer_encoding && !credentials.is_empty() {
+        return None;
     }
-    head_bytes.extend_from_slice(b"\r\n");
-    head_bytes.extend_from_slice(&body);
-    head_bytes
+    let raw_body = &response[body_start..];
+    let decoded = if chunked {
+        decode_chunked_body(raw_body)?
+    } else {
+        raw_body.to_vec()
+    };
+    let body = credentials.redact_bytes(&decoded);
+    let mut out = Vec::with_capacity(response.len());
+    out.extend_from_slice(status_line.as_bytes());
+    out.extend_from_slice(b"\r\n");
+    for (key, value) in headers {
+        if key.is_empty() {
+            out.extend_from_slice(value.as_bytes());
+        } else {
+            out.extend_from_slice(key.as_bytes());
+            out.extend_from_slice(b": ");
+            out.extend_from_slice(value.as_bytes());
+        }
+        out.extend_from_slice(b"\r\n");
+    }
+    if had_content_length || chunked || !body.is_empty() {
+        out.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
+    }
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(&body);
+    Some(out)
 }
 
 fn parse_request_line(head: &str) -> Option<(String, String, String)> {
@@ -901,6 +1000,7 @@ fn rewrite_request(
         target.to_string()
     };
     let normalized = normalize_host(host);
+    let path = state.credentials.inject(&normalized, &path);
     let body_bytes = state.credentials.inject_bytes(&normalized, &request.body);
     let mut out = String::new();
     out.push_str(&format!("{method} {path} {version}\r\n"));
@@ -926,6 +1026,7 @@ fn rewrite_request(
             || key.eq_ignore_ascii_case("upgrade")
             || key.eq_ignore_ascii_case("keep-alive")
             || key.eq_ignore_ascii_case("proxy-authorization")
+            || key.eq_ignore_ascii_case("accept-encoding")
         {
             continue;
         }

@@ -39,7 +39,8 @@ async fn seatbelt_blocks_ssh_git_env_writes_and_leaks_no_host_secret() {
     let outside = tempfile::tempdir().unwrap();
     let secret = outside.path().join("secret.txt");
     std::fs::write(&secret, b"host-secret").unwrap();
-    std::fs::create_dir_all(ws.path().join(".git/hooks")).unwrap();
+    std::fs::create_dir_all(ws.path().join(".real_git/hooks")).unwrap();
+    std::os::unix::fs::symlink(ws.path().join(".real_git"), ws.path().join(".git")).unwrap();
 
     let driver = SeatbeltDriver::new();
     driver
@@ -90,6 +91,23 @@ async fn seatbelt_blocks_ssh_git_env_writes_and_leaks_no_host_secret() {
     let out = run(&driver, &handle, "echo pwn > .git/hooks/pre-commit", None).await;
     assert_ne!(out.exit_code, Some(0));
     assert!(!ws.path().join(".git/hooks/pre-commit").exists());
+    assert!(!ws.path().join(".real_git/hooks/pre-commit").exists());
+
+    let out = run(
+        &driver,
+        &handle,
+        "mkdir -p sub && echo pwn > sub/.env.local",
+        None,
+    )
+    .await;
+    assert_ne!(
+        out.exit_code,
+        Some(0),
+        "nested .env writes must be denied: {} {}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(!ws.path().join("sub/.env.local").exists());
 
     let cmd = format!("cat {}", secret.display());
     let out = run(&driver, &handle, &cmd, None).await;

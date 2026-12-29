@@ -12,7 +12,7 @@ use loom_sandbox_core::{
     ApplyFilter, ExecEvent, ExecOutcome, ExecSpec, FsMetadata, NetworkPolicy, SandboxDriver,
     SandboxError, SandboxHandle, SandboxMode, SandboxPolicy, SearchMatch, SearchQuery,
     WorkspaceMountMode, cleanup_orphaned_dirs, effective_timeout, mark_owned_dir,
-    normalize_lexical,
+    normalize_lexical, wildcard_matching_entries,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
@@ -76,6 +76,21 @@ fn canonicalize_preserving_final(path: &Path) -> PathBuf {
         resolved = PathBuf::from(format!("{}*", resolved.to_string_lossy()));
     }
     normalize_lexical(&resolved)
+}
+
+fn expand_deny_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for path in paths {
+        let preserved = canonicalize_preserving_final(path);
+        let resolved = canonicalize_with_missing(path);
+        if !out.contains(&preserved) {
+            out.push(preserved);
+        }
+        if !out.contains(&resolved) {
+            out.push(resolved);
+        }
+    }
+    out
 }
 
 fn resolve_path_for_policy(policy: &SandboxPolicy, path: &Path) -> PathBuf {
@@ -343,19 +358,6 @@ fn mounted_dest(
     None
 }
 
-fn matching_entries(dir: &Path, name_prefix: &str) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut paths: Vec<PathBuf> = entries
-        .flatten()
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with(name_prefix))
-        .map(|entry| entry.path())
-        .collect();
-    paths.sort();
-    paths
-}
-
 fn create_mask(state_root: &Path, next: &mut u32, is_dir: bool) -> Result<PathBuf, SandboxError> {
     let masks = state_root.join("masks");
     std::fs::create_dir_all(&masks)
@@ -390,6 +392,152 @@ fn container_to_host_path(policy: &SandboxPolicy, container_path: &str) -> PathB
         return policy.workspace_root.join(relative);
     }
     PathBuf::from(container_path)
+}
+
+async fn host_search(
+    policy: &SandboxPolicy,
+    query: SearchQuery,
+    cancel: CancellationToken,
+) -> Result<Vec<SearchMatch>, SandboxError> {
+    let policy = policy.clone();
+    let (root, pattern, path, glob, is_grep) = match &query {
+        SearchQuery::Glob {
+            root,
+            pattern,
+            path,
+        } => (root.clone(), pattern.clone(), path.clone(), None, false),
+        SearchQuery::Grep {
+            root,
+            pattern,
+            path,
+            glob,
+        } => (
+            root.clone(),
+            pattern.clone(),
+            path.clone(),
+            glob.clone(),
+            true,
+        ),
+    };
+    let base_host = match path {
+        Some(path) => {
+            let p = Path::new(&path);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                root.join(p)
+            }
+        }
+        None => root,
+    };
+    let base = resolve_path_for_policy(&policy, &base_host);
+    policy
+        .check_read(&base)
+        .map_err(|(kind, hint)| SandboxError::denied(kind, base.display().to_string(), hint))?;
+    let regex = if is_grep {
+        Some(
+            regex::Regex::new(&pattern)
+                .map_err(|err| SandboxError::execution(format!("invalid grep regex: {err}")))?,
+        )
+    } else {
+        None
+    };
+    tokio::task::spawn_blocking(move || {
+        fn walk(
+            dir: &Path,
+            policy: &SandboxPolicy,
+            cancel: &CancellationToken,
+            files: &mut Vec<PathBuf>,
+        ) -> Result<(), SandboxError> {
+            if cancel.is_cancelled() {
+                return Err(SandboxError::execution("container search cancelled"));
+            }
+            let entries = std::fs::read_dir(dir)
+                .map_err(|err| SandboxError::execution(format!("read {}: {err}", dir.display())))?;
+            for entry in entries {
+                let entry = entry.map_err(|err| SandboxError::execution(err.to_string()))?;
+                let file_type = entry
+                    .file_type()
+                    .map_err(|err| SandboxError::execution(err.to_string()))?;
+                let path = entry.path();
+                if file_type.is_symlink() {
+                    continue;
+                }
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if (file_type.is_dir() && (name == ".git" || name == ".loom"))
+                    || policy.is_read_denied(&path)
+                    || policy.check_read(&path).is_err()
+                {
+                    continue;
+                }
+                if file_type.is_dir() {
+                    walk(&path, policy, cancel, files)?;
+                } else if file_type.is_file() {
+                    files.push(path);
+                }
+            }
+            Ok(())
+        }
+        let mut files = Vec::new();
+        walk(&base, &policy, &cancel, &mut files)?;
+        let mut matches = Vec::new();
+        for file in files {
+            if cancel.is_cancelled() {
+                return Err(SandboxError::execution("container search cancelled"));
+            }
+            let relative = file
+                .strip_prefix(&base)
+                .unwrap_or(&file)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if is_grep {
+                if let Some(glob_pattern) = &glob
+                    && !loom_sandbox_core::mock::glob_match(glob_pattern, &relative)
+                {
+                    continue;
+                }
+                let meta = match std::fs::symlink_metadata(&file) {
+                    Ok(meta) if meta.is_file() && meta.len() <= 4 * 1024 * 1024 => meta,
+                    _ => continue,
+                };
+                let _ = meta;
+                let bytes = match std::fs::read(&file) {
+                    Ok(bytes) => bytes,
+                    Err(_) => continue,
+                };
+                if bytes.contains(&0) {
+                    continue;
+                }
+                let text = String::from_utf8_lossy(&bytes);
+                let regex = regex.as_ref().expect("grep regex");
+                for (index, line) in text.lines().enumerate() {
+                    if regex.is_match(line) {
+                        matches.push(SearchMatch {
+                            path: file.display().to_string(),
+                            line_number: Some((index + 1) as u64),
+                            line: Some(line.to_string()),
+                        });
+                        if matches.len() >= 200 {
+                            return Ok(matches);
+                        }
+                    }
+                }
+            } else if loom_sandbox_core::mock::glob_match(&pattern, &relative) {
+                matches.push(SearchMatch {
+                    path: file.display().to_string(),
+                    line_number: None,
+                    line: None,
+                });
+                if matches.len() >= 1000 {
+                    break;
+                }
+            }
+        }
+        Ok(matches)
+    })
+    .await
+    .map_err(|err| SandboxError::execution(format!("host search task failed: {err}")))?
 }
 
 fn copy_tree(src: &Path, dst: &Path) -> Result<(), SandboxError> {
@@ -468,6 +616,10 @@ fn snapshot_tree(root: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>, SandboxError
 impl SandboxDriver for DockerDriver {
     fn name(&self) -> &'static str {
         "docker"
+    }
+
+    fn filesystem_via_driver(&self) -> bool {
+        true
     }
 
     async fn probe(&self) -> Result<(), SandboxError> {
@@ -549,16 +701,8 @@ impl SandboxDriver for DockerDriver {
             .iter()
             .map(|p| canonicalize_with_missing(p))
             .collect();
-        canonical_policy.deny_read_paths = policy
-            .deny_read_paths
-            .iter()
-            .map(|p| canonicalize_preserving_final(p))
-            .collect();
-        canonical_policy.deny_write_paths = policy
-            .deny_write_paths
-            .iter()
-            .map(|p| canonicalize_preserving_final(p))
-            .collect();
+        canonical_policy.deny_read_paths = expand_deny_paths(&policy.deny_read_paths);
+        canonical_policy.deny_write_paths = expand_deny_paths(&policy.deny_write_paths);
 
         let id = NEXT_CONTAINER_ID.fetch_add(1, Ordering::Relaxed);
         let safe: String = session_id
@@ -634,72 +778,109 @@ impl SandboxDriver for DockerDriver {
 
         let effective_root = mount_source.clone();
         let mut mask_counter = 0u32;
+        let mut read_masked_dests: Vec<String> = Vec::new();
+        let dest_for_relative = |rel: &Path| {
+            if rel.as_os_str().is_empty() {
+                CONTAINER_WORKSPACE.to_string()
+            } else {
+                format!(
+                    "{CONTAINER_WORKSPACE}/{}",
+                    rel.to_string_lossy().replace('\\', "/")
+                )
+            }
+        };
         for denied in &canonical_policy.deny_read_paths {
             let raw = denied.to_string_lossy();
-            if let Some(prefix) = raw.strip_suffix('*') {
-                let prefix_path = Path::new(prefix);
-                if let Ok(rel_prefix) = prefix_path.strip_prefix(&canonical_policy.workspace_root)
-                    && let Some(name_prefix) = rel_prefix.file_name().and_then(|n| n.to_str())
-                {
-                    let parent_rel = rel_prefix.parent().unwrap_or(Path::new(""));
-                    let scan_dir = if parent_rel.as_os_str().is_empty() {
-                        effective_root.clone()
-                    } else {
-                        effective_root.join(parent_rel)
-                    };
-                    for entry in matching_entries(&scan_dir, name_prefix) {
+            if raw.ends_with('*') {
+                let prefix_raw = raw.strip_suffix('*').unwrap_or(raw.as_ref());
+                let prefix_path = Path::new(prefix_raw);
+                if let Ok(rel_prefix) = prefix_path.strip_prefix(&canonical_policy.workspace_root) {
+                    let mapped_prefix = effective_root.join(rel_prefix);
+                    let mut mapped = mapped_prefix.to_string_lossy().into_owned();
+                    mapped.push('*');
+                    for entry in wildcard_matching_entries(Path::new(&mapped)) {
                         if let Ok(rel) = entry.strip_prefix(&effective_root) {
-                            let dest = if rel.as_os_str().is_empty() {
-                                CONTAINER_WORKSPACE.to_string()
-                            } else {
-                                format!(
-                                    "{CONTAINER_WORKSPACE}/{}",
-                                    rel.to_string_lossy().replace('\\', "/")
-                                )
-                            };
-                            let mask = create_mask(&state_root, &mut mask_counter, true)?;
+                            if rel.as_os_str().is_empty() {
+                                continue;
+                            }
+                            let dest = dest_for_relative(rel);
+                            let is_dir = std::fs::symlink_metadata(&entry)
+                                .map(|meta| meta.is_dir())
+                                .unwrap_or(false);
+                            let mask = create_mask(&state_root, &mut mask_counter, is_dir)?;
                             push_bind(&mut mounts, &mask, &dest, true);
+                            read_masked_dests.push(dest);
+                        }
+                    }
+                } else {
+                    for entry in wildcard_matching_entries(denied) {
+                        if let Some((dest, source)) =
+                            mounted_dest(&canonical_policy, &effective_root, &entry)
+                        {
+                            let is_dir = std::fs::symlink_metadata(&source)
+                                .map(|meta| meta.is_dir())
+                                .unwrap_or(false);
+                            let mask = create_mask(&state_root, &mut mask_counter, is_dir)?;
+                            push_bind(&mut mounts, &mask, &dest, true);
+                            read_masked_dests.push(dest);
                         }
                     }
                 }
                 continue;
             }
             if let Some((dest, source)) = mounted_dest(&canonical_policy, &effective_root, denied) {
-                let is_dir = !source.exists() || source.is_dir();
+                let is_dir = !source.exists()
+                    || std::fs::symlink_metadata(&source)
+                        .map(|meta| meta.is_dir())
+                        .unwrap_or(false);
                 let mask = create_mask(&state_root, &mut mask_counter, is_dir)?;
                 push_bind(&mut mounts, &mask, &dest, true);
+                read_masked_dests.push(dest);
             }
         }
+        let dest_read_masked = |dest: &str| {
+            read_masked_dests
+                .iter()
+                .any(|masked| dest == masked || dest.starts_with(&format!("{masked}/")))
+        };
         for denied in &canonical_policy.deny_write_paths {
             let raw = denied.to_string_lossy();
-            if let Some(prefix) = raw.strip_suffix('*') {
-                let prefix_path = Path::new(prefix);
-                if let Ok(rel_prefix) = prefix_path.strip_prefix(&canonical_policy.workspace_root)
-                    && let Some(name_prefix) = rel_prefix.file_name().and_then(|n| n.to_str())
-                {
-                    let parent_rel = rel_prefix.parent().unwrap_or(Path::new(""));
-                    let scan_dir = if parent_rel.as_os_str().is_empty() {
-                        effective_root.clone()
-                    } else {
-                        effective_root.join(parent_rel)
-                    };
-                    for entry in matching_entries(&scan_dir, name_prefix) {
+            if raw.ends_with('*') {
+                let prefix_raw = raw.strip_suffix('*').unwrap_or(raw.as_ref());
+                let prefix_path = Path::new(prefix_raw);
+                if let Ok(rel_prefix) = prefix_path.strip_prefix(&canonical_policy.workspace_root) {
+                    let mapped_prefix = effective_root.join(rel_prefix);
+                    let mut mapped = mapped_prefix.to_string_lossy().into_owned();
+                    mapped.push('*');
+                    for entry in wildcard_matching_entries(Path::new(&mapped)) {
                         if let Ok(rel) = entry.strip_prefix(&effective_root) {
-                            let dest = if rel.as_os_str().is_empty() {
-                                CONTAINER_WORKSPACE.to_string()
-                            } else {
-                                format!(
-                                    "{CONTAINER_WORKSPACE}/{}",
-                                    rel.to_string_lossy().replace('\\', "/")
-                                )
-                            };
+                            if rel.as_os_str().is_empty() {
+                                continue;
+                            }
+                            let dest = dest_for_relative(rel);
+                            if dest_read_masked(&dest) {
+                                continue;
+                            }
                             push_bind(&mut mounts, &entry, &dest, true);
                         }
                     }
+                } else {
+                    for entry in wildcard_matching_entries(denied) {
+                        if let Some((dest, source)) =
+                            mounted_dest(&canonical_policy, &effective_root, &entry)
+                            && !dest_read_masked(&dest)
+                            && source.exists()
+                        {
+                            push_bind(&mut mounts, &source, &dest, true);
+                        }
+                    }
                 }
                 continue;
             }
             if let Some((dest, source)) = mounted_dest(&canonical_policy, &effective_root, denied) {
+                if dest_read_masked(&dest) {
+                    continue;
+                }
                 if source.exists() {
                     push_bind(&mut mounts, &source, &dest, true);
                 } else {
@@ -727,6 +908,9 @@ impl SandboxDriver for DockerDriver {
         }
         if let Some(pids) = canonical_policy.limits.max_pids {
             args.push(format!("--pids-limit={pids}"));
+        }
+        if let Some(seconds) = canonical_policy.limits.max_cpu_seconds {
+            args.push(format!("--ulimit=cpu={seconds}"));
         }
         if let Some(user) = host_user_spec() {
             args.push(format!("--user={user}"));
@@ -1217,6 +1401,9 @@ impl SandboxDriver for DockerDriver {
                     session.policy.clone(),
                 ))
             })?;
+        if container.is_empty() {
+            return host_search(&policy, query, cancel).await;
+        }
         let mut matches = Vec::new();
         if is_grep {
             let output = self
@@ -1231,6 +1418,12 @@ impl SandboxDriver for DockerDriver {
                     ],
                 )
                 .await?;
+            if !output.status.success() && output.status.code() != Some(1) {
+                return Err(SandboxError::execution(format!(
+                    "container grep failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                )));
+            }
             for line in String::from_utf8_lossy(&output.stdout).lines() {
                 let mut parts = line.splitn(3, ':');
                 let (Some(path), Some(line_no), Some(text)) =
@@ -1270,6 +1463,12 @@ impl SandboxDriver for DockerDriver {
                     ],
                 )
                 .await?;
+            if !output.status.success() {
+                return Err(SandboxError::execution(format!(
+                    "container find failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                )));
+            }
             for path in String::from_utf8_lossy(&output.stdout).lines() {
                 let host_path = container_to_host_path(&policy, path);
                 if host_path.components().any(|component| {
@@ -1303,6 +1502,11 @@ impl SandboxDriver for DockerDriver {
 
     async fn pause(&self, handle: &SandboxHandle) -> Result<(), SandboxError> {
         let container = self.session(handle, |session| Ok(session.container.clone()))?;
+        if container.is_empty() {
+            return Err(SandboxError::Unavailable(
+                "docker session is in host-direct mode and has no container to pause".into(),
+            ));
+        }
         let output = self
             .docker_output(&["pause".to_string(), container])
             .await?;
@@ -1317,6 +1521,11 @@ impl SandboxDriver for DockerDriver {
 
     async fn resume(&self, handle: &SandboxHandle) -> Result<(), SandboxError> {
         let container = self.session(handle, |session| Ok(session.container.clone()))?;
+        if container.is_empty() {
+            return Err(SandboxError::Unavailable(
+                "docker session is in host-direct mode and has no container to resume".into(),
+            ));
+        }
         let output = self
             .docker_output(&["unpause".to_string(), container])
             .await?;
@@ -1414,7 +1623,16 @@ impl SandboxDriver for DockerDriver {
                     host_path.display()
                 )));
             }
-            let host_current = std::fs::read(&host_path).ok();
+            let host_current = match std::fs::read(&host_path) {
+                Ok(bytes) => Some(bytes),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(err) => {
+                    return Err(SandboxError::execution(format!(
+                        "read host file {} for apply conflict check: {err}",
+                        host_path.display()
+                    )));
+                }
+            };
             let base = base_snapshot.get(relative);
             if host_current.is_some() != base.is_some() || host_current.as_ref() != base {
                 return Err(SandboxError::execution(format!(
@@ -1560,6 +1778,10 @@ impl SandboxDriver for OpenSandboxDriver {
         "opensandbox"
     }
 
+    fn filesystem_via_driver(&self) -> bool {
+        true
+    }
+
     async fn probe(&self) -> Result<(), SandboxError> {
         Err(SandboxError::Unavailable(
             "opensandbox driver is not configured (set an OpenSandbox endpoint to enable egress/credential vault integration)"
@@ -1676,14 +1898,19 @@ async fn docker_prepare_hardens_container_and_rejects_duplicate_sessions() {
     let bin = fake_docker(&log);
     let ws = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(ws.path().join(".git")).unwrap();
+    std::fs::create_dir_all(ws.path().join("sub")).unwrap();
     std::fs::write(ws.path().join(".env.local"), b"secret").unwrap();
+    std::fs::write(ws.path().join("sub/.env.prod"), b"secret").unwrap();
+    let nested_env = std::fs::canonicalize(ws.path().join("sub/.env.prod")).unwrap();
     let driver = DockerDriver::new()
         .with_docker_bin(bin)
         .with_state_dir(log_dir.path().join("state"));
-    let policy = SandboxPolicy::workspace_default(ws.path());
+    let mut policy = SandboxPolicy::workspace_default(ws.path());
+    policy.limits.max_cpu_seconds = Some(5);
     let handle = driver.prepare_session("dup", &policy).await.unwrap();
     let first = std::fs::read_to_string(&log).unwrap();
     assert!(first.contains("--cap-drop=ALL"), "{first}");
+    assert!(first.contains("--ulimit=cpu=5"), "{first}");
     assert!(
         first.contains("--security-opt=no-new-privileges"),
         "{first}"
@@ -1692,6 +1919,13 @@ async fn docker_prepare_hardens_container_and_rejects_duplicate_sessions() {
     assert!(first.contains("--network=none"), "{first}");
     assert!(first.contains("--user="), "{first}");
     assert!(first.contains(":ro"), "{first}");
+    assert!(
+        first.contains(&format!(
+            "{}:/workspace/sub/.env.prod:ro",
+            nested_env.display()
+        )),
+        "nested .env must be masked read-only: {first}"
+    );
 
     let _second = driver.prepare_session("dup", &policy).await.unwrap();
     let second = std::fs::read_to_string(&log).unwrap();
@@ -1739,6 +1973,31 @@ async fn docker_danger_full_access_runs_on_host_without_container() {
     assert!(
         !log_contents.lines().any(|line| line.starts_with("run ")),
         "danger mode must not create a container: {log_contents}"
+    );
+    assert!(matches!(
+        driver.pause(&handle).await,
+        Err(SandboxError::Unavailable(_))
+    ));
+    assert!(matches!(
+        driver.resume(&handle).await,
+        Err(SandboxError::Unavailable(_))
+    ));
+    std::fs::write(ws.path().join("hello.txt"), b"needle").unwrap();
+    let matches = driver
+        .fs_search(
+            &handle,
+            SearchQuery::Glob {
+                root: ws.path().to_path_buf(),
+                pattern: "*.txt".into(),
+                path: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches.iter().any(|m| m.path.contains("hello.txt")),
+        "host-direct search must use the host filesystem: {matches:?}"
     );
     driver.destroy(&handle).await.unwrap();
 }

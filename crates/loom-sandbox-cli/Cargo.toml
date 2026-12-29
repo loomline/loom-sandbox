@@ -8,6 +8,7 @@ name = "loom-sandbox"
 path = "src/main.rs"
 
 [dependencies]
+async-trait.workspace = true
 loom-sandbox-container.workspace = true
 loom-core.workspace = true
 loom-sandbox-core.workspace = true
