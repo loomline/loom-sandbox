@@ -1,0 +1,229 @@
+//! `loom_tools::ShellBackend` adapter routing commands through a [`SandboxDriver`].
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use async_trait::async_trait;
+use loom_core::CancellationToken;
+use loom_sandbox_core::{
+    AuditLog, AuditRecord, DenyKind, ExecEvent, ExecSpec, SandboxDriver, SandboxError,
+    SandboxHandle, SandboxPolicy,
+};
+use loom_tools::shell::{
+    ShellBackend, ShellExecOutput, ShellExecRequest, ShellOutputSink, ShellStream,
+};
+use tokio::sync::Mutex;
+
+use crate::path_policy::SandboxPathPolicy;
+use crate::stats::SandboxStats;
+
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(0);
+
+struct SessionState {
+    handle: Option<SandboxHandle>,
+    policy: SandboxPolicy,
+}
+
+/// `ShellBackend` executing every command inside a sandbox driver session.
+pub struct SandboxShellBackend {
+    driver: Arc<dyn SandboxDriver>,
+    path_policy: SandboxPathPolicy,
+    state: Mutex<SessionState>,
+    session_id: String,
+    audit: Option<Arc<AuditLog>>,
+    stats: Option<Arc<SandboxStats>>,
+}
+
+impl std::fmt::Debug for SandboxShellBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SandboxShellBackend")
+            .field("driver", &self.driver.name())
+            .field("session_id", &self.session_id)
+            .field("workspace_root", &self.path_policy.workspace_root())
+            .finish()
+    }
+}
+
+impl SandboxShellBackend {
+    pub fn new(driver: Arc<dyn SandboxDriver>, policy: SandboxPolicy) -> Self {
+        let id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+        Self::with_session_id(
+            driver,
+            policy,
+            format!("sandbox-{}-{id}", std::process::id()),
+        )
+    }
+
+    pub fn with_session_id(
+        driver: Arc<dyn SandboxDriver>,
+        policy: SandboxPolicy,
+        session_id: impl Into<String>,
+    ) -> Self {
+        let path_policy = SandboxPathPolicy::new(policy.clone());
+        Self {
+            driver,
+            path_policy,
+            state: Mutex::new(SessionState {
+                handle: None,
+                policy,
+            }),
+            session_id: session_id.into(),
+            audit: None,
+            stats: None,
+        }
+    }
+
+    pub fn with_audit(mut self, audit: Arc<AuditLog>) -> Self {
+        self.session_id = audit.session_id().to_string();
+        self.audit = Some(audit);
+        self
+    }
+
+    pub fn with_stats(mut self, stats: Arc<SandboxStats>) -> Self {
+        self.stats = Some(stats);
+        self
+    }
+
+    pub fn driver_name(&self) -> &'static str {
+        self.driver.name()
+    }
+
+    pub fn policy(&self) -> &SandboxPolicy {
+        self.path_policy.policy()
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    /// Eagerly prepare the underlying sandbox session and return its handle.
+    pub async fn prepare(&self) -> Result<SandboxHandle, SandboxError> {
+        let mut state = self.state.lock().await;
+        if let Some(handle) = &state.handle {
+            return Ok(handle.clone());
+        }
+        let handle = self
+            .driver
+            .prepare_session(&self.session_id, &state.policy)
+            .await?;
+        state.handle = Some(handle.clone());
+        Ok(handle)
+    }
+
+    /// Destroy the underlying sandbox session, releasing resources.
+    pub async fn destroy(&self) -> Result<(), SandboxError> {
+        let mut state = self.state.lock().await;
+        if let Some(handle) = state.handle.take() {
+            self.driver.destroy(&handle).await?;
+        }
+        Ok(())
+    }
+
+    /// Access the active (or lazily created) handle for direct driver use.
+    pub async fn handle(&self) -> Result<SandboxHandle, SandboxError> {
+        self.prepare().await
+    }
+
+    fn record_denial(&self, kind: DenyKind, target: &str, hint: &str) {
+        if let Some(stats) = &self.stats {
+            stats.record(kind);
+        }
+        if let Some(audit) = &self.audit {
+            let _ = audit.append(AuditRecord::denial(
+                self.session_id.clone(),
+                kind,
+                target,
+                hint,
+            ));
+        }
+    }
+
+    fn filtered_env(&self) -> BTreeMap<String, String> {
+        let host: BTreeMap<String, String> = std::env::vars().collect();
+        self.path_policy
+            .policy()
+            .env
+            .filter_env(&host, &BTreeMap::new())
+    }
+}
+
+#[async_trait]
+impl ShellBackend for SandboxShellBackend {
+    async fn exec(
+        &self,
+        request: ShellExecRequest,
+        cancel: CancellationToken,
+        on_output: ShellOutputSink<'_>,
+    ) -> Result<ShellExecOutput, String> {
+        // Validate workdir against the sandbox read/write scope before spawning.
+        let workdir = match self.path_policy.check_read(&request.workdir) {
+            Ok(prepared) => prepared,
+            Err((kind, target, hint)) => {
+                let target_str = target.display().to_string();
+                self.record_denial(kind, &target_str, &hint);
+                return Err(SandboxError::denied(kind, target_str, hint).to_string());
+            }
+        };
+        let handle = self.prepare().await.map_err(|err| err.to_string())?;
+        let policy = self.path_policy.policy();
+        let mut timeout = request.timeout.or(policy.limits.default_timeout);
+        if let Some(max) = policy.limits.max_timeout
+            && timeout.is_some_and(|t| t > max)
+        {
+            timeout = Some(max);
+        }
+        let spec = ExecSpec {
+            command: request.command.clone(),
+            workdir,
+            env: self.filtered_env(),
+            timeout,
+        };
+        let mut forward_err: Option<String> = None;
+        let mut sink = |event: ExecEvent| match event {
+            ExecEvent::Stdout(text) => on_output(ShellStream::Stdout, &text),
+            ExecEvent::Stderr(text) => on_output(ShellStream::Stderr, &text),
+        };
+        let outcome = self
+            .driver
+            .exec(&handle, spec, cancel, &mut sink)
+            .await
+            .map_err(|err| {
+                if let SandboxError::Denied { kind, .. } = &err {
+                    self.record_denial(*kind, "", "driver denied command");
+                }
+                let _ = &mut forward_err;
+                err.to_string()
+            })?;
+        if outcome.cancelled {
+            return Ok(ShellExecOutput::Cancelled {
+                partial_output: combine_output(&outcome),
+            });
+        }
+        if outcome.timed_out {
+            return Ok(ShellExecOutput::TimedOut {
+                partial_output: combine_output(&outcome),
+                timeout: timeout.unwrap_or_default(),
+            });
+        }
+        Ok(ShellExecOutput::Exited {
+            output: combine_output(&outcome),
+            exit_code: outcome.exit_code,
+            signal: outcome.signal,
+        })
+    }
+}
+
+fn combine_output(outcome: &loom_sandbox_core::ExecOutcome) -> String {
+    let mut output = outcome.stdout.clone();
+    if !outcome.stderr.is_empty() {
+        output.push_str(&outcome.stderr);
+    }
+    output
+}
+
+/// Convenience helper building a sandbox policy rooted at `workspace_root`.
+pub fn default_policy(workspace_root: impl Into<PathBuf>) -> SandboxPolicy {
+    SandboxPolicy::workspace_default(workspace_root)
+}

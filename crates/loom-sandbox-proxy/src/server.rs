@@ -1,0 +1,764 @@
+//! Local HTTP/CONNECT + SOCKS5 filtering proxy with dynamic domain approval and
+//! TLS MITM Credential Injection Proxy.
+
+use std::collections::{BTreeMap, HashSet};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use loom_sandbox_core::{
+    AuditLog, AuditRecord, DenyKind, NetworkPolicy, SandboxError, SandboxPolicy,
+};
+use rustls::ClientConfig;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+
+use crate::approval::{NetworkApprovalBroker, NetworkApprovalDecision, NetworkApprovalRequest};
+use crate::ca::{SessionCa, upstream_client_config};
+use crate::creds::{CredentialStore, host_allowed, normalize_host};
+
+const MAX_HEAD_BYTES: usize = 64 * 1024;
+const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+const IO_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Configuration for one session-scoped filtering proxy.
+pub struct ProxyConfig {
+    pub session_id: String,
+    pub network: NetworkPolicy,
+    pub broker: Option<Arc<dyn NetworkApprovalBroker>>,
+    pub approval_timeout: Duration,
+    /// Non-interactive paths (headless, ACP, app-server) must leave this false
+    /// so unknown domains fail closed without prompting.
+    pub interactive: bool,
+    pub audit: Arc<AuditLog>,
+    pub credentials: CredentialStore,
+    pub state_dir: PathBuf,
+    pub extra_upstream_ca_pem: Option<String>,
+}
+
+impl ProxyConfig {
+    pub fn from_policy(
+        session_id: impl Into<String>,
+        policy: &SandboxPolicy,
+        audit: Arc<AuditLog>,
+        credentials: CredentialStore,
+        state_dir: PathBuf,
+    ) -> Self {
+        Self {
+            session_id: session_id.into(),
+            network: policy.network.clone(),
+            broker: None,
+            approval_timeout: Duration::from_secs(60),
+            interactive: false,
+            audit,
+            credentials,
+            state_dir,
+            extra_upstream_ca_pem: None,
+        }
+    }
+}
+
+struct ProxyState {
+    session_id: String,
+    network: NetworkPolicy,
+    broker: Option<Arc<dyn NetworkApprovalBroker>>,
+    approval_timeout: Duration,
+    interactive: bool,
+    audit: Arc<AuditLog>,
+    session_allowed: Mutex<HashSet<String>>,
+    credentials: CredentialStore,
+    ca: SessionCa,
+    upstream_tls: Arc<ClientConfig>,
+}
+
+impl ProxyState {
+    fn record_denial(&self, host: &str, detail: &str) {
+        let _ = self.audit.append(AuditRecord::denial(
+            self.session_id.clone(),
+            DenyKind::Network,
+            host.to_string(),
+            detail,
+        ));
+    }
+
+    async fn authorize(&self, host: &str, port: u16, context: Option<&str>) -> bool {
+        let host = normalize_host(host);
+        match &self.network {
+            NetworkPolicy::Deny => {
+                self.record_denial(&host, "network policy is deny");
+                false
+            }
+            NetworkPolicy::Allow => true,
+            NetworkPolicy::Allowlist {
+                domains,
+                dynamic_approval,
+            } => {
+                if host_allowed(&host, domains) {
+                    return true;
+                }
+                if let Ok(allowed) = self.session_allowed.lock()
+                    && allowed.contains(&host)
+                {
+                    return true;
+                }
+                // Reject raw IP literals unless explicitly allowlisted above.
+                if host.parse::<std::net::IpAddr>().is_ok() {
+                    self.record_denial(&host, "direct IP target is not allowlisted");
+                    return false;
+                }
+                if !dynamic_approval {
+                    self.record_denial(&host, "host not in static allowlist");
+                    return false;
+                }
+                if !self.interactive {
+                    self.record_denial(
+                        &host,
+                        "dynamic approval required but session is non-interactive (fail-closed)",
+                    );
+                    return false;
+                }
+                let Some(broker) = &self.broker else {
+                    self.record_denial(&host, "no NetworkApprovalBroker configured (fail-closed)");
+                    return false;
+                };
+                let request = NetworkApprovalRequest {
+                    session_id: self.session_id.clone(),
+                    host: host.clone(),
+                    port,
+                    context: context.map(str::to_string),
+                };
+                let decision =
+                    tokio::time::timeout(self.approval_timeout, broker.request_approval(request))
+                        .await;
+                match decision {
+                    Ok(Ok(NetworkApprovalDecision::AllowOnce)) => {
+                        let _ = self.audit.append(
+                            AuditRecord::now(self.session_id.clone(), "network_approved_once")
+                                .with_target(host),
+                        );
+                        true
+                    }
+                    Ok(Ok(NetworkApprovalDecision::AllowSession)) => {
+                        if let Ok(mut allowed) = self.session_allowed.lock() {
+                            allowed.insert(host.clone());
+                        }
+                        let _ = self.audit.append(
+                            AuditRecord::now(self.session_id.clone(), "network_approved_session")
+                                .with_target(host),
+                        );
+                        true
+                    }
+                    Ok(Ok(NetworkApprovalDecision::Deny)) => {
+                        self.record_denial(&host, "user denied outbound connection");
+                        false
+                    }
+                    Ok(Err(err)) => {
+                        self.record_denial(&host, &format!("approval broker error: {err}"));
+                        false
+                    }
+                    Err(_) => {
+                        self.record_denial(&host, "approval request timed out");
+                        false
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Running session-scoped proxy; dropping it does not stop the accept loop
+/// until [`ProxyHandle::shutdown`] is called.
+pub struct ProxyHandle {
+    addr: SocketAddr,
+    state: Arc<ProxyState>,
+    ca_pem_path: PathBuf,
+    shutdown_tx: watch::Sender<bool>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for ProxyHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxyHandle")
+            .field("addr", &self.addr)
+            .finish()
+    }
+}
+
+impl ProxyHandle {
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn port(&self) -> u16 {
+        self.addr.port()
+    }
+
+    pub fn proxy_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.addr.port())
+    }
+
+    pub fn ca_pem_path(&self) -> &std::path::Path {
+        &self.ca_pem_path
+    }
+
+    pub fn ca_pem(&self) -> &str {
+        self.state.ca.pem()
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.state.session_id
+    }
+
+    pub fn is_interactive(&self) -> bool {
+        self.state.interactive
+    }
+
+    /// Environment overrides injected into sandboxed processes for this proxy:
+    /// proxy URLs, session CA trust variables, and credential placeholders
+    /// (never real credential values).
+    pub fn env_overrides(&self) -> BTreeMap<String, String> {
+        let mut env = BTreeMap::new();
+        let url = self.proxy_url();
+        for key in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            env.insert(key.to_string(), url.clone());
+        }
+        env.insert("NO_PROXY".to_string(), String::new());
+        env.insert("no_proxy".to_string(), String::new());
+        let ca_path = self.ca_pem_path.to_string_lossy().into_owned();
+        for key in [
+            "SSL_CERT_FILE",
+            "NODE_EXTRA_CA_CERTS",
+            "CURL_CA_BUNDLE",
+            "REQUESTS_CA_BUNDLE",
+        ] {
+            env.insert(key.to_string(), ca_path.clone());
+        }
+        for (key, value) in self.state.credentials.sandbox_env() {
+            env.insert(key, value);
+        }
+        env
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    /// Wait for the accept loop to finish after shutdown.
+    pub async fn wait(mut self) {
+        self.shutdown();
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+
+    /// True when any credential binding applies to `host` (used by tests/diagnostics).
+    pub fn has_credential_binding_for(&self, host: &str) -> bool {
+        self.state.credentials.has_binding_for(host)
+    }
+}
+
+impl Drop for ProxyHandle {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Some(task) = &self.task {
+            task.abort();
+        }
+    }
+}
+
+/// Start the filtering proxy on a random loopback port.
+pub async fn start_proxy(config: ProxyConfig) -> Result<ProxyHandle, SandboxError> {
+    let ca = SessionCa::generate()?;
+    let ca_dir = if config.state_dir.as_os_str().is_empty() {
+        std::env::temp_dir()
+            .join("loom-sandbox-proxy")
+            .join(&config.session_id)
+    } else {
+        config.state_dir.clone()
+    };
+    let ca_pem_path = ca.write_pem(&ca_dir)?;
+    let upstream_tls = upstream_client_config(config.extra_upstream_ca_pem.as_deref());
+    let state = Arc::new(ProxyState {
+        session_id: config.session_id,
+        network: config.network,
+        broker: config.broker,
+        approval_timeout: config.approval_timeout,
+        interactive: config.interactive,
+        audit: config.audit,
+        session_allowed: Mutex::new(HashSet::new()),
+        credentials: config.credentials,
+        ca,
+        upstream_tls,
+    });
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .map_err(|err| SandboxError::execution(format!("bind proxy listener: {err}")))?;
+    let addr = listener
+        .local_addr()
+        .map_err(|err| SandboxError::execution(format!("proxy local_addr: {err}")))?;
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let loop_state = Arc::clone(&state);
+    let task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                accepted = listener.accept() => {
+                    match accepted {
+                        Ok((stream, _peer)) => {
+                            let conn_state = Arc::clone(&loop_state);
+                            tokio::spawn(async move {
+                                let _ = handle_connection(stream, conn_state).await;
+                            });
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+    });
+    Ok(ProxyHandle {
+        addr,
+        state,
+        ca_pem_path,
+        shutdown_tx,
+        task: Some(task),
+    })
+}
+
+async fn handle_connection(stream: TcpStream, state: Arc<ProxyState>) -> Result<(), SandboxError> {
+    let mut peek = [0u8; 1];
+    let n = stream
+        .peek(&mut peek)
+        .await
+        .map_err(|err| SandboxError::execution(format!("proxy peek: {err}")))?;
+    if n == 0 {
+        return Ok(());
+    }
+    if peek[0] == 0x05 {
+        handle_socks5(stream, state).await
+    } else {
+        handle_http(stream, state).await
+    }
+}
+
+async fn handle_http(mut client: TcpStream, state: Arc<ProxyState>) -> Result<(), SandboxError> {
+    let (head, leftover) = match read_http_head(&mut client).await {
+        Ok(head) => head,
+        Err(_) => return Ok(()),
+    };
+    let Some((method, target, version)) = parse_request_line(&head) else {
+        let _ = client
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        return Ok(());
+    };
+    if method.eq_ignore_ascii_case("CONNECT") {
+        let Some((host, port)) = parse_host_port(&target, 443) else {
+            let _ = client
+                .write_all(
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            return Ok(());
+        };
+        if !state.authorize(&host, port, Some("CONNECT")).await {
+            let _ = client
+                .write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            return Ok(());
+        }
+        client
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await
+            .map_err(|err| SandboxError::execution(format!("write CONNECT response: {err}")))?;
+        client.flush().await.ok();
+        let normalized = normalize_host(&host);
+        if state.credentials.has_binding_for(&normalized) {
+            return mitm_https(client, &normalized, port, state).await;
+        }
+        return tunnel(client, &host, port).await;
+    }
+
+    // Plain HTTP proxy request.
+    let (host, port) = match target_host_port(&target, &head) {
+        Some(pair) => pair,
+        None => {
+            let _ = client
+                .write_all(
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            return Ok(());
+        }
+    };
+    if !state.authorize(&host, port, Some(method.as_str())).await {
+        let _ = client
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        return Ok(());
+    }
+    let request = read_http_request_with_body(&head, leftover, &mut client).await?;
+    let rewritten = rewrite_request(&state, &host, &method, &target, &version, request, None);
+    let mut upstream = TcpStream::connect((host.as_str(), port))
+        .await
+        .map_err(|err| SandboxError::execution(format!("connect upstream {host}:{port}: {err}")))?;
+    upstream
+        .write_all(&rewritten)
+        .await
+        .map_err(|err| SandboxError::execution(format!("write upstream: {err}")))?;
+    upstream.flush().await.ok();
+    let response = read_to_end_timeout(&mut upstream).await;
+    let response = state.credentials.redact(&response);
+    client
+        .write_all(response.as_bytes())
+        .await
+        .map_err(|err| SandboxError::execution(format!("write client: {err}")))?;
+    client.flush().await.ok();
+    Ok(())
+}
+
+async fn mitm_https(
+    client: TcpStream,
+    host: &str,
+    port: u16,
+    state: Arc<ProxyState>,
+) -> Result<(), SandboxError> {
+    let server_config = state.ca.server_config_for(host)?;
+    let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
+    let mut tls_client = match tokio::time::timeout(IO_TIMEOUT, acceptor.accept(client)).await {
+        Ok(Ok(stream)) => stream,
+        _ => return Ok(()),
+    };
+    let (head, leftover) = match read_http_head(&mut tls_client).await {
+        Ok(head) => head,
+        Err(_) => return Ok(()),
+    };
+    let Some((method, target, version)) = parse_request_line(&head) else {
+        return Ok(());
+    };
+    let request = read_http_request_with_body(&head, leftover, &mut tls_client).await?;
+    let rewritten = rewrite_request(
+        &state,
+        host,
+        &method,
+        &target,
+        &version,
+        request,
+        Some(host),
+    );
+    let upstream_tcp = TcpStream::connect((host, port))
+        .await
+        .map_err(|err| SandboxError::execution(format!("connect upstream {host}:{port}: {err}")))?;
+    let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
+        .map_err(|err| SandboxError::execution(format!("invalid SNI host {host}: {err}")))?;
+    let connector = tokio_rustls::TlsConnector::from(Arc::clone(&state.upstream_tls));
+    let mut upstream_tls = connector
+        .connect(server_name, upstream_tcp)
+        .await
+        .map_err(|err| SandboxError::execution(format!("upstream TLS handshake: {err}")))?;
+    upstream_tls
+        .write_all(&rewritten)
+        .await
+        .map_err(|err| SandboxError::execution(format!("write upstream TLS: {err}")))?;
+    upstream_tls.flush().await.ok();
+    let response = read_to_end_timeout(&mut upstream_tls).await;
+    let redacted = state.credentials.redact(&response);
+    tls_client
+        .write_all(redacted.as_bytes())
+        .await
+        .map_err(|err| SandboxError::execution(format!("write client TLS: {err}")))?;
+    tls_client.flush().await.ok();
+    tls_client.shutdown().await.ok();
+    Ok(())
+}
+
+async fn tunnel(mut client: TcpStream, host: &str, port: u16) -> Result<(), SandboxError> {
+    let mut upstream = TcpStream::connect((host, port))
+        .await
+        .map_err(|err| SandboxError::execution(format!("connect {host}:{port}: {err}")))?;
+    let _ = tokio::time::timeout(
+        IO_TIMEOUT,
+        tokio::io::copy_bidirectional(&mut client, &mut upstream),
+    )
+    .await;
+    Ok(())
+}
+
+async fn handle_socks5(mut client: TcpStream, state: Arc<ProxyState>) -> Result<(), SandboxError> {
+    let mut greeting = [0u8; 2];
+    if client.read_exact(&mut greeting).await.is_err() || greeting[0] != 5 {
+        return Ok(());
+    }
+    let mut methods = vec![0u8; greeting[1] as usize];
+    if client.read_exact(&mut methods).await.is_err() {
+        return Ok(());
+    }
+    // No-auth only.
+    client.write_all(&[5, 0]).await.ok();
+    let mut req = [0u8; 4];
+    if client.read_exact(&mut req).await.is_err() || req[0] != 5 {
+        return Ok(());
+    }
+    let cmd = req[1];
+    let host = match req[3] {
+        1 => {
+            let mut addr = [0u8; 4];
+            if client.read_exact(&mut addr).await.is_err() {
+                return Ok(());
+            }
+            std::net::Ipv4Addr::from(addr).to_string()
+        }
+        3 => {
+            let mut len = [0u8; 1];
+            if client.read_exact(&mut len).await.is_err() {
+                return Ok(());
+            }
+            let mut domain = vec![0u8; len[0] as usize];
+            if client.read_exact(&mut domain).await.is_err() {
+                return Ok(());
+            }
+            String::from_utf8_lossy(&domain).into_owned()
+        }
+        4 => {
+            let mut addr = [0u8; 16];
+            if client.read_exact(&mut addr).await.is_err() {
+                return Ok(());
+            }
+            std::net::Ipv6Addr::from(addr).to_string()
+        }
+        _ => return Ok(()),
+    };
+    let mut port_bytes = [0u8; 2];
+    if client.read_exact(&mut port_bytes).await.is_err() {
+        return Ok(());
+    }
+    let port = u16::from_be_bytes(port_bytes);
+    if cmd != 1 {
+        client.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await.ok();
+        return Ok(());
+    }
+    if !state.authorize(&host, port, Some("SOCKS5 CONNECT")).await {
+        client.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]).await.ok();
+        return Ok(());
+    }
+    client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.ok();
+    tunnel(client, &host, port).await
+}
+
+async fn read_http_head<S: AsyncRead + Unpin>(
+    stream: &mut S,
+) -> Result<(String, Vec<u8>), std::io::Error> {
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "connection closed before headers",
+            ));
+        }
+        buffer.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = find_header_end(&buffer) {
+            let head = String::from_utf8_lossy(&buffer[..pos]).into_owned();
+            let leftover = buffer[pos..].to_vec();
+            return Ok((head, leftover));
+        }
+        if buffer.len() > MAX_HEAD_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "HTTP headers too large",
+            ));
+        }
+    }
+}
+
+fn find_header_end(buffer: &[u8]) -> Option<usize> {
+    buffer
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|pos| pos + 4)
+}
+
+fn parse_request_line(head: &str) -> Option<(String, String, String)> {
+    let line = head.lines().next()?;
+    let mut parts = line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let target = parts.next()?.to_string();
+    let version = parts.next().unwrap_or("HTTP/1.1").to_string();
+    Some((method, target, version))
+}
+
+fn parse_host_port(target: &str, default_port: u16) -> Option<(String, u16)> {
+    if let Some(rest) = target.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let host = rest[..end].to_string();
+        let after = &rest[end + 1..];
+        let port = after
+            .strip_prefix(':')
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(default_port);
+        return Some((host, port));
+    }
+    if let Some((host, port)) = target.rsplit_once(':')
+        && port.parse::<u16>().is_ok()
+    {
+        return Some((host.to_string(), port.parse().ok()?));
+    }
+    Some((target.to_string(), default_port))
+}
+
+fn header_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    for line in head.lines().skip(1) {
+        if let Some((key, value)) = line.split_once(':')
+            && key.trim().eq_ignore_ascii_case(name)
+        {
+            return Some(value.trim());
+        }
+    }
+    None
+}
+
+fn target_host_port(target: &str, head: &str) -> Option<(String, u16)> {
+    if let Some(rest) = target
+        .strip_prefix("http://")
+        .or_else(|| target.strip_prefix("https://"))
+    {
+        let authority = rest.split('/').next().unwrap_or(rest);
+        return parse_host_port(authority, 80);
+    }
+    let host_header = header_value(head, "Host")?;
+    parse_host_port(host_header, 80)
+}
+
+struct HttpRequest {
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+async fn read_http_request_with_body<S: AsyncRead + Unpin>(
+    head: &str,
+    leftover: Vec<u8>,
+    stream: &mut S,
+) -> Result<HttpRequest, SandboxError> {
+    let mut headers = Vec::new();
+    for line in head.lines().skip(1) {
+        if let Some((key, value)) = line.split_once(':') {
+            headers.push((key.trim().to_string(), value.trim().to_string()));
+        }
+    }
+    let content_length = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, v)| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    if content_length > MAX_BODY_BYTES {
+        return Err(SandboxError::execution("request body too large"));
+    }
+    let mut body = leftover;
+    body.truncate(body.len().min(content_length));
+    while body.len() < content_length {
+        let mut chunk = vec![0u8; content_length - body.len()];
+        let n = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|err| SandboxError::execution(format!("read request body: {err}")))?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    Ok(HttpRequest { headers, body })
+}
+
+fn rewrite_request(
+    state: &ProxyState,
+    host: &str,
+    method: &str,
+    target: &str,
+    version: &str,
+    request: HttpRequest,
+    host_override: Option<&str>,
+) -> Vec<u8> {
+    let path = if let Some(rest) = target
+        .strip_prefix("http://")
+        .or_else(|| target.strip_prefix("https://"))
+    {
+        match rest.find('/') {
+            Some(idx) => rest[idx..].to_string(),
+            None => "/".to_string(),
+        }
+    } else {
+        target.to_string()
+    };
+    let normalized = normalize_host(host);
+    let body_text = String::from_utf8_lossy(&request.body).into_owned();
+    let injected_body = state.credentials.inject(&normalized, &body_text);
+    let body_bytes = injected_body.as_bytes().to_vec();
+    let mut out = String::new();
+    out.push_str(&format!("{method} {path} {version}\r\n"));
+    let mut saw_host = false;
+    for (key, value) in &request.headers {
+        if key.eq_ignore_ascii_case("connection")
+            || key.eq_ignore_ascii_case("proxy-connection")
+            || key.eq_ignore_ascii_case("content-length")
+        {
+            continue;
+        }
+        let injected = state.credentials.inject(&normalized, value);
+        if key.eq_ignore_ascii_case("host") {
+            saw_host = true;
+            let host_value = host_override.map(str::to_string).unwrap_or(injected);
+            out.push_str(&format!("Host: {host_value}\r\n"));
+            continue;
+        }
+        out.push_str(&format!("{key}: {injected}\r\n"));
+    }
+    if !saw_host {
+        let host_value = host_override.unwrap_or(host);
+        out.push_str(&format!("Host: {host_value}\r\n"));
+    }
+    if !body_bytes.is_empty() || !request.body.is_empty() {
+        out.push_str(&format!("Content-Length: {}\r\n", body_bytes.len()));
+    }
+    out.push_str("Connection: close\r\n\r\n");
+    let mut bytes = out.into_bytes();
+    bytes.extend_from_slice(&body_bytes);
+    bytes
+}
+
+async fn read_to_end_timeout<S: AsyncRead + Unpin>(stream: &mut S) -> String {
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let deadline = tokio::time::Instant::now() + IO_TIMEOUT;
+    loop {
+        match tokio::time::timeout_at(deadline, stream.read(&mut chunk)).await {
+            Ok(Ok(0)) | Err(_) => break,
+            Ok(Ok(n)) => {
+                bytes.extend_from_slice(&chunk[..n]);
+                if bytes.len() > MAX_BODY_BYTES {
+                    break;
+                }
+            }
+            Ok(Err(_)) => break,
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}

@@ -1,0 +1,517 @@
+//! Acceptance tests: filtering proxy static allow/deny, dynamic approval
+//! decisions (once/session/deny/timeout/non-interactive fail-closed), SOCKS5,
+//! placeholder credential substitution, and TLS MITM response redaction.
+
+#![allow(deprecated)]
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use loom_sandbox_core::{AuditLog, CredentialBinding, NetworkPolicy, SandboxPolicy};
+use loom_sandbox_proxy::{
+    ActiveCredential, CredentialStore, NetworkApprovalBrokerFn, NetworkApprovalDecision,
+    NetworkApprovalRequest, ProxyConfig, ProxyHandle, start_proxy,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+async fn start_http_echo_server() -> (u16, Arc<tokio::sync::Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let seen = Arc::clone(&seen_clone);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let head = String::from_utf8_lossy(&buf[..pos + 4]).into_owned();
+                                let content_length = head
+                                    .lines()
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        k.eq_ignore_ascii_case("content-length")
+                                            .then(|| v.trim().parse::<usize>().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                                while buf.len() < pos + 4 + content_length {
+                                    match stream.read(&mut chunk).await {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+                let request = String::from_utf8_lossy(&buf).into_owned();
+                seen.lock().await.push(request.clone());
+                let body = format!("echo:{request}");
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    (port, seen)
+}
+
+async fn http_via_proxy(proxy_port: u16, target: &str, extra_headers: &str, body: &str) -> String {
+    let mut stream = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+    let request = format!(
+        "POST http://{target}/v1 HTTP/1.1\r\nHost: {target}\r\n{extra_headers}Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response)).await;
+    String::from_utf8_lossy(&response).into_owned()
+}
+
+fn base_config(state_dir: &std::path::Path, session: &str, network: NetworkPolicy) -> ProxyConfig {
+    let audit = Arc::new(AuditLog::new(state_dir, session));
+    let policy = SandboxPolicy::workspace_default(std::env::temp_dir()).with_network(network);
+    ProxyConfig::from_policy(
+        session,
+        &policy,
+        audit,
+        CredentialStore::empty(),
+        state_dir.join(session),
+    )
+}
+
+async fn start(config: ProxyConfig) -> ProxyHandle {
+    start_proxy(config).await.unwrap()
+}
+
+#[tokio::test]
+async fn static_allowlist_blocks_unknown_and_deny_blocks_all() {
+    let dir = tempfile::tempdir().unwrap();
+    let (upstream_port, _seen) = start_http_echo_server().await;
+    let target = format!("127.0.0.1:{upstream_port}");
+
+    // Deny policy blocks everything.
+    let deny = start(base_config(dir.path(), "deny", NetworkPolicy::Deny)).await;
+    let response = http_via_proxy(deny.port(), &target, "", "hi").await;
+    assert!(response.contains("403 Forbidden"), "{response}");
+    deny.shutdown();
+
+    // Static allowlist permits listed host, denies other hosts.
+    let allowlist = start(base_config(
+        dir.path(),
+        "allowlist",
+        NetworkPolicy::Allowlist {
+            domains: vec!["127.0.0.1".into()],
+            dynamic_approval: false,
+        },
+    ))
+    .await;
+    let response = http_via_proxy(allowlist.port(), &target, "", "hi").await;
+    assert!(response.contains("200 OK"), "{response}");
+    assert!(response.contains("echo:"), "{response}");
+
+    let response = http_via_proxy(allowlist.port(), "localhost:9", "", "hi").await;
+    assert!(response.contains("403 Forbidden"), "{response}");
+
+    // Direct IP not on allowlist is rejected even with dynamic approval enabled.
+    let ip_deny = start(base_config(
+        dir.path(),
+        "ipdeny",
+        NetworkPolicy::Allowlist {
+            domains: vec!["example.com".into()],
+            dynamic_approval: true,
+        },
+    ))
+    .await;
+    let mut config_calls = 0;
+    let _ = &mut config_calls;
+    let response = http_via_proxy(ip_deny.port(), &target, "", "hi").await;
+    assert!(response.contains("403 Forbidden"), "{response}");
+    ip_deny.shutdown();
+
+    let audit = AuditLog::new(dir.path(), "deny");
+    let records = audit.read_all().unwrap();
+    assert!(records.iter().any(|r| r.event == "denied"));
+}
+
+#[tokio::test]
+async fn dynamic_approval_decisions_and_fail_closed_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let (upstream_port, _seen) = start_http_echo_server().await;
+    let target = format!("localhost:{upstream_port}");
+    let network = || NetworkPolicy::Allowlist {
+        domains: Vec::new(),
+        dynamic_approval: true,
+    };
+
+    // AllowSession caches the domain for later connections.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_clone = Arc::clone(&calls);
+    let mut config = base_config(dir.path(), "session", network());
+    config.interactive = true;
+    config.broker = Some(Arc::new(NetworkApprovalBrokerFn(
+        move |req: NetworkApprovalRequest| {
+            calls_clone.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(req.host, "localhost");
+            NetworkApprovalDecision::AllowSession
+        },
+    )));
+    let proxy = start(config).await;
+    assert!(
+        http_via_proxy(proxy.port(), &target, "", "a")
+            .await
+            .contains("200 OK")
+    );
+    assert!(
+        http_via_proxy(proxy.port(), &target, "", "b")
+            .await
+            .contains("200 OK")
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "AllowSession must cache");
+    proxy.shutdown();
+
+    // Deny blocks.
+    let mut config = base_config(dir.path(), "userdeny", network());
+    config.interactive = true;
+    config.broker = Some(Arc::new(NetworkApprovalBrokerFn(
+        |_: NetworkApprovalRequest| NetworkApprovalDecision::Deny,
+    )));
+    let proxy = start(config).await;
+    let response = http_via_proxy(proxy.port(), &target, "", "a").await;
+    assert!(response.contains("403 Forbidden"), "{response}");
+    proxy.shutdown();
+
+    // Timeout fails closed.
+    struct SlowBroker;
+    #[async_trait::async_trait]
+    impl loom_sandbox_proxy::NetworkApprovalBroker for SlowBroker {
+        async fn request_approval(
+            &self,
+            _request: NetworkApprovalRequest,
+        ) -> Result<NetworkApprovalDecision, String> {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            Ok(NetworkApprovalDecision::AllowOnce)
+        }
+    }
+    let mut config = base_config(dir.path(), "timeout", network());
+    config.interactive = true;
+    config.approval_timeout = Duration::from_millis(80);
+    config.broker = Some(Arc::new(SlowBroker));
+    let proxy = start(config).await;
+    let response = http_via_proxy(proxy.port(), &target, "", "a").await;
+    assert!(response.contains("403 Forbidden"), "{response}");
+    proxy.shutdown();
+
+    // Non-interactive never prompts and fails closed.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_clone = Arc::clone(&calls);
+    let mut config = base_config(dir.path(), "noninteractive", network());
+    config.interactive = false;
+    config.broker = Some(Arc::new(NetworkApprovalBrokerFn(
+        move |_: NetworkApprovalRequest| {
+            calls_clone.fetch_add(1, Ordering::SeqCst);
+            NetworkApprovalDecision::AllowOnce
+        },
+    )));
+    let proxy = start(config).await;
+    let response = http_via_proxy(proxy.port(), &target, "", "a").await;
+    assert!(response.contains("403 Forbidden"), "{response}");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    proxy.shutdown();
+
+    // Missing broker fails closed even in interactive mode.
+    let mut config = base_config(dir.path(), "nobroker", network());
+    config.interactive = true;
+    let proxy = start(config).await;
+    let response = http_via_proxy(proxy.port(), &target, "", "a").await;
+    assert!(response.contains("403 Forbidden"), "{response}");
+    proxy.shutdown();
+
+    let records = AuditLog::new(dir.path(), "noninteractive")
+        .read_all()
+        .unwrap();
+    assert!(records.iter().any(|r| {
+        r.detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("non-interactive")
+    }));
+}
+
+#[tokio::test]
+async fn socks5_filters_hosts_and_tunnels_allowed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (upstream_port, _seen) = start_http_echo_server().await;
+    let proxy = start(base_config(
+        dir.path(),
+        "socks",
+        NetworkPolicy::Allowlist {
+            domains: vec!["127.0.0.1".into()],
+            dynamic_approval: false,
+        },
+    ))
+    .await;
+
+    // Allowed tunnel.
+    let mut stream = TcpStream::connect(("127.0.0.1", proxy.port()))
+        .await
+        .unwrap();
+    stream.write_all(&[5, 1, 0]).await.unwrap();
+    let mut reply = [0u8; 2];
+    stream.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply, [5, 0]);
+    let port_bytes = upstream_port.to_be_bytes();
+    stream
+        .write_all(&[5, 1, 0, 1, 127, 0, 0, 1, port_bytes[0], port_bytes[1]])
+        .await
+        .unwrap();
+    let mut connect_reply = [0u8; 10];
+    stream.read_exact(&mut connect_reply).await.unwrap();
+    assert_eq!(connect_reply[1], 0);
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut response)).await;
+    let text = String::from_utf8_lossy(&response);
+    assert!(text.contains("200 OK"), "{text}");
+
+    // Denied tunnel.
+    let mut stream = TcpStream::connect(("127.0.0.1", proxy.port()))
+        .await
+        .unwrap();
+    stream.write_all(&[5, 1, 0]).await.unwrap();
+    stream.read_exact(&mut reply).await.unwrap();
+    stream
+        .write_all(&[
+            5, 1, 0, 3, 7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 0, 80,
+        ])
+        .await
+        .unwrap();
+    let mut connect_reply = [0u8; 10];
+    stream.read_exact(&mut connect_reply).await.unwrap();
+    assert_eq!(connect_reply[1], 2);
+    proxy.shutdown();
+}
+
+#[tokio::test]
+async fn credential_placeholder_injected_for_allowed_host_and_redacted_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let (upstream_port, seen) = start_http_echo_server().await;
+    let target = format!("127.0.0.1:{upstream_port}");
+    let store = CredentialStore::from_active(vec![ActiveCredential {
+        env_var: "API_KEY".into(),
+        placeholder: "loom_ph_token".into(),
+        real_value: "real-secret-value".into(),
+        allowed_hosts: vec!["127.0.0.1".into()],
+    }]);
+    let audit = Arc::new(AuditLog::new(dir.path(), "creds"));
+    let policy = SandboxPolicy::workspace_default(std::env::temp_dir()).with_network(
+        NetworkPolicy::Allowlist {
+            domains: vec!["127.0.0.1".into()],
+            dynamic_approval: false,
+        },
+    );
+    let mut config =
+        ProxyConfig::from_policy("creds", &policy, audit, store, dir.path().join("creds"));
+    config.extra_upstream_ca_pem = None;
+    let proxy = start(config).await;
+
+    let env = proxy.env_overrides();
+    assert_eq!(
+        env.get("API_KEY").map(String::as_str),
+        Some("loom_ph_token")
+    );
+    assert!(!env.values().any(|v| v.contains("real-secret-value")));
+    assert!(env.contains_key("HTTP_PROXY"));
+    assert!(env.contains_key("SSL_CERT_FILE"));
+    assert!(std::path::Path::new(env.get("SSL_CERT_FILE").unwrap()).exists());
+
+    let response = http_via_proxy(
+        proxy.port(),
+        &target,
+        "Authorization: Bearer loom_ph_token\r\n",
+        "token=loom_ph_token",
+    )
+    .await;
+    assert!(
+        !response.contains("real-secret-value"),
+        "response must redact: {response}"
+    );
+    assert!(response.contains("[REDACTED]"), "{response}");
+    let requests = seen.lock().await;
+    let sent = requests.last().expect("upstream request");
+    assert!(sent.contains("Bearer real-secret-value"), "{sent}");
+    assert!(sent.contains("token=real-secret-value"), "{sent}");
+    proxy.shutdown();
+}
+
+#[tokio::test]
+async fn https_mitm_injects_credential_and_redacts_response() {
+    use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
+    use rustls::pki_types::PrivateKeyDer;
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // Upstream test HTTPS server with its own CA.
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params
+        .distinguished_name
+        .push(DnType::CommonName, "Test Upstream CA");
+    let ca_key = KeyPair::generate().unwrap();
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let upstream_ca_pem = ca_cert.pem();
+
+    let mut leaf_params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+    leaf_params.is_ca = IsCa::ExplicitNoCa;
+    leaf_params
+        .distinguished_name
+        .push(DnType::CommonName, "localhost");
+    let leaf_key = KeyPair::generate().unwrap();
+    let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key).unwrap();
+    let chain = vec![leaf_cert.der().clone(), ca_cert.der().clone()];
+    let key = PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+        leaf_key.serialize_der(),
+    ));
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let server_config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(chain, key)
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let upstream_port = listener.local_addr().unwrap().port();
+    let seen_auth = Arc::new(std::sync::Mutex::new(String::new()));
+    let seen_clone = Arc::clone(&seen_auth);
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await
+            && let Ok(mut tls) = acceptor.accept(stream).await
+        {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                match tls.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                }
+            }
+            let request = String::from_utf8_lossy(&buf).into_owned();
+            *seen_clone.lock().unwrap() = request;
+            let body = "response echo real-secret-value";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = tls.write_all(response.as_bytes()).await;
+            let _ = tls.shutdown().await;
+        }
+    });
+
+    let store = CredentialStore::from_active(vec![ActiveCredential {
+        env_var: "API_KEY".into(),
+        placeholder: "loom_ph_token".into(),
+        real_value: "real-secret-value".into(),
+        allowed_hosts: vec!["localhost".into()],
+    }]);
+    let audit = Arc::new(AuditLog::new(dir.path(), "mitm"));
+    let policy = SandboxPolicy::workspace_default(std::env::temp_dir()).with_network(
+        NetworkPolicy::Allowlist {
+            domains: vec!["localhost".into()],
+            dynamic_approval: false,
+        },
+    );
+    let mut config =
+        ProxyConfig::from_policy("mitm", &policy, audit, store, dir.path().join("mitm"));
+    config.extra_upstream_ca_pem = Some(upstream_ca_pem);
+    let proxy = start(config).await;
+
+    // CONNECT through proxy.
+    let mut tcp = TcpStream::connect(("127.0.0.1", proxy.port()))
+        .await
+        .unwrap();
+    let connect = format!(
+        "CONNECT localhost:{upstream_port} HTTP/1.1\r\nHost: localhost:{upstream_port}\r\n\r\n"
+    );
+    tcp.write_all(connect.as_bytes()).await.unwrap();
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        tcp.read_exact(&mut byte).await.unwrap();
+        head.push(byte[0]);
+    }
+    assert!(
+        String::from_utf8_lossy(&head).contains("200"),
+        "{:?}",
+        String::from_utf8_lossy(&head)
+    );
+
+    // TLS client trusting the proxy session CA.
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in rustls_pemfile::certs(&mut proxy.ca_pem().as_bytes()).flatten() {
+        roots.add(cert).unwrap();
+    }
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let client_config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
+    let server_name = rustls::pki_types::ServerName::try_from("localhost".to_string()).unwrap();
+    let mut tls_client = connector.connect(server_name, tcp).await.unwrap();
+    let request = "POST /v1 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer loom_ph_token\r\nContent-Length: 0\r\n\r\n";
+    tls_client.write_all(request.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    let _ = tokio::time::timeout(
+        Duration::from_secs(5),
+        tls_client.read_to_end(&mut response),
+    )
+    .await;
+    let text = String::from_utf8_lossy(&response);
+    assert!(text.contains("200 OK"), "{text}");
+    assert!(!text.contains("real-secret-value"), "must redact: {text}");
+    assert!(text.contains("[REDACTED]"), "{text}");
+    let seen = seen_auth.lock().unwrap().clone();
+    assert!(
+        seen.contains("Bearer real-secret-value"),
+        "upstream saw: {seen}"
+    );
+    proxy.shutdown();
+
+    // CredentialBinding -> env var lookup helper check.
+    let binding = CredentialBinding {
+        env_var: "API_KEY".into(),
+        placeholder: "p".into(),
+        allowed_hosts: vec!["localhost".into()],
+    };
+    let store = CredentialStore::from_bindings_with(&[binding], |_| Some("v".into()));
+    let env: BTreeMap<String, String> = store.sandbox_env().into_iter().collect();
+    assert_eq!(env.get("API_KEY").map(String::as_str), Some("p"));
+}

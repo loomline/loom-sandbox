@@ -1,0 +1,293 @@
+//! Acceptance tests for permission overlay, escalation guards, `/sandbox`
+//! control, approval recorder single-use rules, and TUI footer descriptors.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use loom_app_server::{ApprovalRecorder, RememberedApproval};
+use loom_core::interaction::{InteractionKind, PendingInteraction};
+use loom_core::{
+    LoomError, PermissionDecision, PermissionMode, PermissionRequest, UserInputBroker,
+};
+use loom_runtime::PermissionOverlay;
+use loom_sandbox_core::{AuditLog, MockDriver, SandboxDriver, SandboxMode, SandboxPolicy};
+use loom_sandbox_loom::{
+    SandboxApprovalRecorder, SandboxControl, SandboxPermissionOverlay, SandboxSession,
+    SandboxStats, requires_single_approval, sandbox_footer_descriptor,
+};
+use loom_ui_contract::UiSlot;
+
+struct FixedInputBroker {
+    answer: String,
+}
+
+#[async_trait]
+impl UserInputBroker for FixedInputBroker {
+    async fn request_user_input(&self, _prompt: &str) -> Result<String, LoomError> {
+        Ok(self.answer.clone())
+    }
+}
+
+fn request(tool: &str, arguments: serde_json::Value) -> PermissionRequest {
+    PermissionRequest::new(
+        "call-1",
+        tool,
+        arguments,
+        PermissionMode::new(PermissionMode::DEFAULT),
+        false,
+    )
+}
+
+#[test]
+fn overlay_auto_allows_safe_calls_and_preserves_guards() {
+    let policy = SandboxPolicy::workspace_default("/tmp/ws");
+    let overlay = SandboxPermissionOverlay::new(policy.clone());
+    let ask = PermissionDecision::Ask {
+        reason: "base ask".into(),
+    };
+
+    let safe = request("bash", serde_json::json!({"command": "ls -la"}));
+    assert_eq!(
+        overlay.overlay(&safe, ask.clone(), false),
+        PermissionDecision::Allow
+    );
+
+    // Dangerous commands stay behind approval.
+    let dangerous = request("bash", serde_json::json!({"command": "rm -rf /tmp/x"}));
+    assert!(matches!(
+        overlay.overlay(&dangerous, ask.clone(), false),
+        PermissionDecision::Ask { .. }
+    ));
+
+    // Explicit deny/ask rules from loom-policy are never weakened.
+    let denied = PermissionDecision::Deny {
+        reason: "user rule".into(),
+    };
+    assert_eq!(overlay.overlay(&safe, denied.clone(), true), denied);
+    assert!(matches!(
+        overlay.overlay(&safe, ask.clone(), true),
+        PermissionDecision::Ask { .. }
+    ));
+
+    // Protected paths stay behind approval.
+    let protected = request("write", serde_json::json!({"path": "/tmp/ws/.git/HEAD"}));
+    assert!(matches!(
+        overlay.overlay(&protected, ask.clone(), false),
+        PermissionDecision::Ask { .. }
+    ));
+
+    // Escalation requests require explicit single-use UNSANDBOXED approval.
+    let escalate = request(
+        "bash",
+        serde_json::json!({"command": "echo hi", "escalate": true}),
+    );
+    match overlay.overlay(&escalate, ask.clone(), false) {
+        PermissionDecision::Ask { reason } => assert!(reason.contains("UNSANDBOXED")),
+        other => panic!("expected Ask, got {other:?}"),
+    }
+
+    // Strict mode disables auto-allow.
+    let strict = SandboxPermissionOverlay::new(policy.clone()).with_strict(true);
+    assert!(matches!(
+        strict.overlay(&safe, ask.clone(), false),
+        PermissionDecision::Ask { .. }
+    ));
+
+    // ReadOnly mode disables auto-allow.
+    let read_only = SandboxPermissionOverlay::new(SandboxPolicy::read_only("/tmp/ws"));
+    assert!(matches!(
+        read_only.overlay(&safe, ask, false),
+        PermissionDecision::Ask { .. }
+    ));
+}
+
+struct RecordingRecorder;
+
+struct DummyApproval;
+
+impl RememberedApproval for DummyApproval {
+    fn matches(&self, _request: &PermissionRequest) -> bool {
+        true
+    }
+}
+
+impl ApprovalRecorder for RecordingRecorder {
+    fn remember_tool_approval(
+        &self,
+        _interaction: &PendingInteraction,
+    ) -> Result<Arc<dyn RememberedApproval>, LoomError> {
+        Ok(Arc::new(DummyApproval))
+    }
+}
+
+#[test]
+fn escalation_approvals_cannot_be_persisted_as_allow_always() {
+    let recorder = SandboxApprovalRecorder::new(Arc::new(RecordingRecorder));
+    let escalation = PendingInteraction::new(
+        "int-1",
+        InteractionKind::ToolApproval {
+            call_id: "call-1".into(),
+            tool_name: "bash".into(),
+            arguments: serde_json::json!({"command": "id", "escalate": true}),
+            reason: Some("UNSANDBOXED escalation".into()),
+            annotations: Default::default(),
+        },
+    );
+    assert!(requires_single_approval(&escalation));
+    let reason = recorder
+        .always_allow_unavailable_reason(&escalation)
+        .expect("always allow must be disabled");
+    assert!(reason.contains("UNSANDBOXED"));
+    assert!(recorder.remember_tool_approval(&escalation).is_err());
+
+    let normal = PendingInteraction::new(
+        "int-2",
+        InteractionKind::ToolApproval {
+            call_id: "call-2".into(),
+            tool_name: "bash".into(),
+            arguments: serde_json::json!({"command": "ls"}),
+            reason: Some("policy ask".into()),
+            annotations: Default::default(),
+        },
+    );
+    assert!(!requires_single_approval(&normal));
+    assert!(recorder.always_allow_unavailable_reason(&normal).is_none());
+    assert!(recorder.remember_tool_approval(&normal).is_ok());
+}
+
+#[tokio::test]
+async fn sandbox_command_controls_modes_network_and_requires_confirmation() {
+    let ws = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let driver: Arc<dyn SandboxDriver> = Arc::new(MockDriver::new());
+    let policy = SandboxPolicy::workspace_default(ws.path());
+    let audit = Arc::new(AuditLog::new(state.path(), "control"));
+    let stats = Arc::new(SandboxStats::new());
+    let handle = driver.prepare_session("control", &policy).await.unwrap();
+    let control = SandboxControl::new(driver, Some(handle), policy, stats, audit);
+
+    let status = control.execute("status").await.unwrap();
+    assert!(status.contains("driver: mock"), "{status}");
+    assert!(status.contains("mode: ws"), "{status}");
+    assert!(status.contains("network: deny"), "{status}");
+
+    // Destructive mode switches require confirmation; non-interactive fails closed.
+    let err = control.execute("mode ro").await.unwrap_err();
+    assert!(err.to_string().contains("confirmation required"), "{err}");
+
+    let confirmed = control.execute("mode ro --confirm").await.unwrap();
+    assert!(confirmed.contains("ro"));
+    assert_eq!(control.policy().mode, SandboxMode::ReadOnly);
+
+    // Off/danger mode also requires confirmation.
+    let err = control.execute("mode off").await.unwrap_err();
+    assert!(err.to_string().contains("confirmation required"), "{err}");
+    control.execute("mode off --confirm").await.unwrap();
+    assert_eq!(control.policy().mode, SandboxMode::DangerFullAccess);
+
+    // Network allowlist management.
+    control.execute("net allow example.com").await.unwrap();
+    assert_eq!(control.allowed_domains(), vec!["example.com".to_string()]);
+    let listed = control.execute("net list").await.unwrap();
+    assert!(listed.contains("example.com"), "{listed}");
+    control.execute("net revoke example.com").await.unwrap();
+    assert!(control.allowed_domains().is_empty());
+
+    // Audit output lists denied operations after FS denials.
+    let fs = loom_sandbox_loom::SandboxFsBackend::new(SandboxPolicy::workspace_default(ws.path()))
+        .with_audit(Arc::new(AuditLog::new(state.path(), "control")))
+        .with_stats(Arc::new(SandboxStats::new()));
+    use loom_tools::fs::{FsBackend, FsWriteOptions};
+    let _ = fs
+        .write_atomic(
+            &ws.path().join(".git/HEAD"),
+            b"x",
+            FsWriteOptions::new(ws.path(), ".git/HEAD"),
+            loom_core::CancellationToken::new(),
+        )
+        .await;
+    let audit_text = control.execute("audit").await.unwrap();
+    assert!(audit_text.contains("denied"), "{audit_text}");
+}
+
+#[tokio::test]
+async fn interactive_confirmation_broker_controls_mode_switch() {
+    let ws = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let driver: Arc<dyn SandboxDriver> = Arc::new(MockDriver::new());
+    let policy = SandboxPolicy::workspace_default(ws.path());
+    let audit = Arc::new(AuditLog::new(state.path(), "control-io"));
+    let stats = Arc::new(SandboxStats::new());
+    let handle = driver.prepare_session("control-io", &policy).await.unwrap();
+    let control = SandboxControl::new(driver, Some(handle), policy, stats, audit)
+        .with_confirmation(Arc::new(FixedInputBroker {
+            answer: "Confirm".into(),
+        }));
+    control.execute("mode ro").await.unwrap();
+    assert_eq!(control.policy().mode, SandboxMode::ReadOnly);
+
+    let ws2 = tempfile::tempdir().unwrap();
+    let state2 = tempfile::tempdir().unwrap();
+    let driver2: Arc<dyn SandboxDriver> = Arc::new(MockDriver::new());
+    let policy2 = SandboxPolicy::workspace_default(ws2.path());
+    let audit2 = Arc::new(AuditLog::new(state2.path(), "control-cancel"));
+    let stats2 = Arc::new(SandboxStats::new());
+    let handle2 = driver2
+        .prepare_session("control-cancel", &policy2)
+        .await
+        .unwrap();
+    let control2 = SandboxControl::new(driver2, Some(handle2), policy2, stats2, audit2)
+        .with_confirmation(Arc::new(FixedInputBroker {
+            answer: "Cancel".into(),
+        }));
+    let err = control2.execute("mode off").await.unwrap_err();
+    assert!(err.to_string().contains("cancelled"), "{err}");
+    assert_eq!(control2.policy().mode, SandboxMode::WorkspaceWrite);
+}
+
+#[tokio::test]
+async fn session_footer_descriptor_and_ui_provider() {
+    let ws = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let driver: Arc<dyn SandboxDriver> = Arc::new(MockDriver::new());
+    let policy = SandboxPolicy::workspace_default(ws.path());
+    let session = SandboxSession::start(driver, policy, state.path(), "session-ui")
+        .await
+        .unwrap();
+    session.stats().record(loom_sandbox_core::DenyKind::Read);
+    session.stats().record(loom_sandbox_core::DenyKind::Network);
+    let descriptor = session.footer_descriptor();
+    assert_eq!(descriptor.slot, UiSlot::Footer);
+    assert_eq!(
+        descriptor.text,
+        "[sandbox: mock | ws-write | net:deny | blocked: 2 (r:1 w:0 net:1)]"
+    );
+
+    let provider = session.ui_descriptors_provider();
+    let (descriptors, _) = provider();
+    assert_eq!(descriptors.len(), 1);
+    assert_eq!(descriptors[0].slot, UiSlot::Footer);
+
+    let spec = session.command_spec();
+    assert_eq!(spec.descriptor.name, "sandbox");
+
+    // Session orchestrator produces a working command spec and base tools config.
+    let config = session.base_tools_config();
+    assert!(config.file_backend.is_some());
+    assert!(config.search_backend.is_some());
+    assert!(config.shell_backend.is_some());
+
+    // Direct footer helper respects mode/network labels.
+    let readonly = sandbox_footer_descriptor(
+        "seatbelt",
+        &SandboxPolicy::read_only("/tmp/x"),
+        &SandboxStats::new(),
+    );
+    assert!(
+        readonly.text.contains("| ro | net:deny |"),
+        "{}",
+        readonly.text
+    );
+
+    session.destroy().await.unwrap();
+}

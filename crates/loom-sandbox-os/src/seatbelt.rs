@@ -1,0 +1,513 @@
+//! macOS Seatbelt (`sandbox-exec`) driver generating per-session SBPL profiles.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use loom_core::CancellationToken;
+use loom_sandbox_core::{
+    AuditLog, ExecEvent, ExecOutcome, ExecSpec, NetworkPolicy, SandboxDriver, SandboxError,
+    SandboxHandle, SandboxMode, SandboxPolicy, WorkspaceMountMode,
+};
+use loom_sandbox_proxy::{
+    CredentialStore, NetworkApprovalBroker, ProxyConfig, ProxyHandle, start_proxy,
+};
+
+use crate::process::{SpawnedCommand, canonicalize_with_missing, run_command};
+
+static NEXT_OS_SESSION: AtomicU64 = AtomicU64::new(0);
+
+struct SeatbeltSession {
+    policy: SandboxPolicy,
+    profile_path: PathBuf,
+    dir: PathBuf,
+    workdir: PathBuf,
+    tracked_pids: Arc<Mutex<Vec<u32>>>,
+    proxy: Option<ProxyHandle>,
+    extra_env: BTreeMap<String, String>,
+}
+
+/// macOS Seatbelt driver; fails closed when `sandbox-exec` is unavailable.
+#[derive(Default)]
+pub struct SeatbeltDriver {
+    sessions: Mutex<HashMap<String, SeatbeltSession>>,
+    state_dir: Option<PathBuf>,
+    broker: Option<Arc<dyn NetworkApprovalBroker>>,
+    interactive: bool,
+    approval_timeout: Option<Duration>,
+}
+
+impl std::fmt::Debug for SeatbeltDriver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SeatbeltDriver").finish()
+    }
+}
+
+impl SeatbeltDriver {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Configure the state directory used for per-session audit logs and proxy CA files.
+    pub fn with_state_dir(mut self, state_dir: impl Into<PathBuf>) -> Self {
+        self.state_dir = Some(state_dir.into());
+        self
+    }
+
+    /// Configure the dynamic domain approval broker (interactive host UI channel).
+    pub fn with_approval_broker(mut self, broker: Arc<dyn NetworkApprovalBroker>) -> Self {
+        self.broker = Some(broker);
+        self
+    }
+
+    /// Mark whether the session has an interactive approval channel. Non-interactive
+    /// sessions fail closed for unknown domains.
+    pub fn with_interactive(mut self, interactive: bool) -> Self {
+        self.interactive = interactive;
+        self
+    }
+
+    pub fn with_approval_timeout(mut self, timeout: Duration) -> Self {
+        self.approval_timeout = Some(timeout);
+        self
+    }
+
+    fn session<T>(
+        &self,
+        handle: &SandboxHandle,
+        f: impl FnOnce(&SeatbeltSession) -> Result<T, SandboxError>,
+    ) -> Result<T, SandboxError> {
+        let guard = self
+            .sessions
+            .lock()
+            .map_err(|_| SandboxError::execution("seatbelt session lock poisoned"))?;
+        let session = guard.get(&handle.session_id).ok_or_else(|| {
+            SandboxError::execution(format!("unknown seatbelt session {}", handle.session_id))
+        })?;
+        f(session)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn sandbox_exec_path() -> Option<PathBuf> {
+    let default = PathBuf::from("/usr/bin/sandbox-exec");
+    if default.is_file() {
+        return Some(default);
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let candidate = dir.join("sandbox-exec");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+fn sandbox_exec_path() -> Option<PathBuf> {
+    None
+}
+
+#[async_trait]
+impl SandboxDriver for SeatbeltDriver {
+    fn name(&self) -> &'static str {
+        "seatbelt"
+    }
+
+    async fn probe(&self) -> Result<(), SandboxError> {
+        if !cfg!(target_os = "macos") {
+            return Err(SandboxError::Unavailable(
+                "seatbelt driver is only available on macOS".into(),
+            ));
+        }
+        if sandbox_exec_path().is_none() {
+            return Err(SandboxError::Unavailable(
+                "sandbox-exec binary not found; seatbelt driver unavailable".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn prepare_session(
+        &self,
+        session_id: &str,
+        policy: &SandboxPolicy,
+    ) -> Result<SandboxHandle, SandboxError> {
+        self.probe().await?;
+        if !matches!(policy.mount_mode, WorkspaceMountMode::BindMount) {
+            return Err(SandboxError::Unavailable(format!(
+                "seatbelt driver only supports bind mount workspaces, not {}",
+                policy.mount_mode.as_str()
+            )));
+        }
+        let workspace_root = canonicalize_with_missing(&policy.workspace_root);
+        if !workspace_root.is_dir() {
+            return Err(SandboxError::execution(format!(
+                "workspace root {} does not exist",
+                workspace_root.display()
+            )));
+        }
+        let canonical_policy = canonicalize_policy(policy);
+        let mut proxy: Option<ProxyHandle> = None;
+        let mut extra_env = BTreeMap::new();
+        if let NetworkPolicy::Allowlist { .. } = &canonical_policy.network {
+            let state_dir = self
+                .state_dir
+                .clone()
+                .unwrap_or_else(|| std::env::temp_dir().join("loom-sandbox-state"));
+            let audit = Arc::new(AuditLog::new(&state_dir, session_id));
+            let credentials = CredentialStore::from_bindings(&canonical_policy.env.credentials);
+            let config = ProxyConfig {
+                session_id: session_id.to_string(),
+                network: canonical_policy.network.clone(),
+                broker: self.broker.clone(),
+                approval_timeout: self.approval_timeout.unwrap_or(Duration::from_secs(60)),
+                interactive: self.interactive,
+                audit,
+                credentials,
+                state_dir: state_dir.join("sandbox").join(session_id).join("proxy"),
+                extra_upstream_ca_pem: None,
+            };
+            let handle = start_proxy(config).await?;
+            extra_env = handle.env_overrides();
+            proxy = Some(handle);
+        }
+        let proxy_port = proxy.as_ref().map(|handle| handle.port());
+        let profile =
+            build_seatbelt_profile_for_port(&canonical_policy, &workspace_root, proxy_port);
+        let id = NEXT_OS_SESSION.fetch_add(1, Ordering::Relaxed);
+        let safe_session: String = session_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let dir = std::env::temp_dir()
+            .join("loom-sandbox-os")
+            .join(format!("{safe_session}-{}-{id}", std::process::id()));
+        std::fs::create_dir_all(&dir).map_err(|err| {
+            SandboxError::execution(format!(
+                "create seatbelt profile dir {}: {err}",
+                dir.display()
+            ))
+        })?;
+        let profile_path = dir.join("profile.sb");
+        std::fs::write(&profile_path, profile).map_err(|err| {
+            SandboxError::execution(format!(
+                "write seatbelt profile {}: {err}",
+                profile_path.display()
+            ))
+        })?;
+        let mut guard = self
+            .sessions
+            .lock()
+            .map_err(|_| SandboxError::execution("seatbelt session lock poisoned"))?;
+        guard.insert(
+            session_id.to_string(),
+            SeatbeltSession {
+                policy: canonical_policy,
+                profile_path,
+                dir,
+                workdir: workspace_root,
+                tracked_pids: Arc::new(Mutex::new(Vec::new())),
+                proxy,
+                extra_env,
+            },
+        );
+        Ok(SandboxHandle {
+            session_id: session_id.to_string(),
+            driver_name: self.name().to_string(),
+        })
+    }
+
+    async fn exec(
+        &self,
+        handle: &SandboxHandle,
+        spec: ExecSpec,
+        cancel: CancellationToken,
+        on_output: &mut (dyn FnMut(ExecEvent) + Send),
+    ) -> Result<ExecOutcome, SandboxError> {
+        let sandbox_exec = sandbox_exec_path()
+            .ok_or_else(|| SandboxError::Unavailable("sandbox-exec binary not found".into()))?;
+        let (profile_path, policy, tracked_pids, extra_env) = self.session(handle, |session| {
+            let workdir = if spec.workdir.as_os_str().is_empty() {
+                session.workdir.clone()
+            } else {
+                canonicalize_with_missing(&spec.workdir)
+            };
+            if !workdir.is_dir() {
+                return Err(SandboxError::execution(format!(
+                    "workdir {} does not exist",
+                    workdir.display()
+                )));
+            }
+            let host_env: BTreeMap<String, String> = std::env::vars().collect();
+            let mut filtered = policy_env(&session.policy, &spec.env, &host_env);
+            for (key, value) in &session.extra_env {
+                filtered.insert(key.clone(), value.clone());
+            }
+            Ok((
+                session.profile_path.clone(),
+                (session.policy.clone(), workdir, filtered),
+                Arc::clone(&session.tracked_pids),
+                session.extra_env.clone(),
+            ))
+        })?;
+        let _ = extra_env;
+        let (session_policy, workdir, env) = policy;
+        let timeout = spec.timeout.or(session_policy.limits.default_timeout);
+        let command = SpawnedCommand {
+            program: sandbox_exec.to_string_lossy().into_owned(),
+            args: vec![
+                "-f".into(),
+                profile_path.to_string_lossy().into_owned(),
+                "/bin/bash".into(),
+                "-c".into(),
+                spec.command,
+            ],
+            workdir,
+            env,
+            timeout,
+        };
+        run_command(command, cancel, tracked_pids, on_output).await
+    }
+
+    async fn destroy(&self, handle: &SandboxHandle) -> Result<(), SandboxError> {
+        let session = {
+            let mut guard = self
+                .sessions
+                .lock()
+                .map_err(|_| SandboxError::execution("seatbelt session lock poisoned"))?;
+            guard.remove(&handle.session_id)
+        };
+        if let Some(session) = session {
+            if let Some(proxy) = &session.proxy {
+                proxy.shutdown();
+            }
+            if let Ok(mut pids) = session.tracked_pids.lock() {
+                for pid in pids.drain(..) {
+                    #[cfg(unix)]
+                    unsafe {
+                        libc::kill(-(pid as i32), libc::SIGKILL);
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir_all(&session.dir);
+        }
+        Ok(())
+    }
+}
+
+fn policy_env(
+    policy: &SandboxPolicy,
+    spec_env: &BTreeMap<String, String>,
+    host_env: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut env = policy.env.filter_env(host_env, spec_env);
+    if !env.contains_key("PATH") {
+        env.insert(
+            "PATH".into(),
+            "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin".into(),
+        );
+    }
+    if let Ok(term) = std::env::var("TERM") {
+        env.entry("TERM".into()).or_insert(term);
+    }
+    env
+}
+
+fn canonicalize_policy(policy: &SandboxPolicy) -> SandboxPolicy {
+    let mut out = policy.clone();
+    out.workspace_root = canonicalize_with_missing(&policy.workspace_root);
+    out.extra_read_paths = policy
+        .extra_read_paths
+        .iter()
+        .map(|p| canonicalize_with_missing(p))
+        .collect();
+    out.extra_write_paths = policy
+        .extra_write_paths
+        .iter()
+        .map(|p| canonicalize_with_missing(p))
+        .collect();
+    out.deny_read_paths = policy
+        .deny_read_paths
+        .iter()
+        .map(|p| canonicalize_with_missing(p))
+        .collect();
+    out.deny_write_paths = policy
+        .deny_write_paths
+        .iter()
+        .map(|p| canonicalize_with_missing(p))
+        .collect();
+    out
+}
+
+fn escape_sbpl(path: &str) -> String {
+    path.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn path_literal(entry: &Path) -> String {
+    let raw = entry.to_string_lossy();
+    format!("\"{}\"", escape_sbpl(&raw))
+}
+
+fn wildcard_regex(entry: &Path) -> Option<String> {
+    let raw = entry.to_string_lossy();
+    let prefix = raw.strip_suffix('*')?;
+    let escaped = prefix
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('.', "\\.")
+        .replace('+', "\\+")
+        .replace('(', "\\(")
+        .replace(')', "\\)");
+    Some(format!("(regex #\"^{escaped}\")"))
+}
+
+/// Render the SBPL profile enforcing read/write/network policy for `policy`.
+pub fn build_seatbelt_profile(policy: &SandboxPolicy, workspace_root: &Path) -> String {
+    build_seatbelt_profile_for_port(policy, workspace_root, None)
+}
+
+/// Render the SBPL profile, optionally permitting outbound connections only to
+/// the session filtering proxy on loopback for allowlist networking.
+pub fn build_seatbelt_profile_for_port(
+    policy: &SandboxPolicy,
+    workspace_root: &Path,
+    proxy_port: Option<u16>,
+) -> String {
+    if policy.mode == SandboxMode::DangerFullAccess {
+        return "(version 1)\n(allow default)\n".to_string();
+    }
+    let mut out = String::new();
+    out.push_str("(version 1)\n");
+    out.push_str("(deny default)\n");
+    out.push_str("(allow process*)\n");
+    out.push_str("(allow sysctl-read)\n");
+    out.push_str("(allow mach-lookup)\n");
+    out.push_str("(allow file-read-metadata)\n");
+    // System runtime paths required to launch shells, dyld, and standard tools.
+    out.push_str("(allow file-read* (literal \"/\")");
+    for dir in [
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/System",
+        "/Library",
+        "/private/etc",
+        "/private/var/db",
+        "/private/var/select",
+        "/dev",
+        "/private/dev",
+        "/opt/homebrew",
+    ] {
+        out.push_str(&format!(" (subpath \"{dir}\")"));
+    }
+    out.push_str(&format!(
+        " (subpath \"{}\")",
+        escape_sbpl(&workspace_root.to_string_lossy())
+    ));
+    for path in &policy.extra_read_paths {
+        out.push_str(&format!(
+            " (subpath \"{}\")",
+            escape_sbpl(&path.to_string_lossy())
+        ));
+    }
+    out.push_str(")\n");
+
+    // Writes.
+    out.push_str("(allow file-write* (literal \"/dev/null\") (literal \"/dev/stdout\") (literal \"/dev/stderr\"))");
+    if policy.mode == SandboxMode::WorkspaceWrite {
+        out.push_str(&format!(
+            "\n(allow file-write* (subpath \"{}\")",
+            escape_sbpl(&workspace_root.to_string_lossy())
+        ));
+        for path in &policy.extra_write_paths {
+            out.push_str(&format!(
+                " (subpath \"{}\")",
+                escape_sbpl(&path.to_string_lossy())
+            ));
+        }
+        out.push_str(")\n");
+    } else {
+        out.push('\n');
+    }
+
+    // Deny rules come after allows (Seatbelt last-match-wins).
+    if !policy.deny_read_paths.is_empty() {
+        out.push_str("(deny file-read*");
+        for entry in &policy.deny_read_paths {
+            if let Some(regex) = wildcard_regex(entry) {
+                out.push(' ');
+                out.push_str(&regex);
+            } else {
+                out.push_str(&format!(" (subpath {})", path_literal(entry)));
+            }
+        }
+        out.push_str(")\n");
+    }
+    if !policy.deny_write_paths.is_empty() {
+        out.push_str("(deny file-write*");
+        for entry in &policy.deny_write_paths {
+            if let Some(regex) = wildcard_regex(entry) {
+                out.push(' ');
+                out.push_str(&regex);
+            } else {
+                out.push_str(&format!(" (subpath {})", path_literal(entry)));
+            }
+        }
+        out.push_str(")\n");
+    }
+    if policy.mode == SandboxMode::ReadOnly {
+        // Read-only sessions cannot even modify the workspace; /dev/null stays allowed above.
+    }
+
+    match &policy.network {
+        NetworkPolicy::Deny => {}
+        NetworkPolicy::Allow => {
+            out.push_str("(allow network*)\n");
+        }
+        NetworkPolicy::Allowlist { .. } => {
+            if let Some(port) = proxy_port {
+                out.push_str(&format!(
+                    "(allow network-outbound (remote ip \"localhost:{port}\"))\n"
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// Helper for tests: canonicalize and render a profile for a policy.
+pub fn profile_for_policy(policy: &SandboxPolicy) -> String {
+    let canonical = canonicalize_policy(policy);
+    let workspace = canonical.workspace_root.clone();
+    build_seatbelt_profile(&canonical, &workspace)
+}
+
+/// Execute a single sandboxed command once using a temporary profile.
+pub async fn exec_ephemeral(
+    policy: &SandboxPolicy,
+    spec: ExecSpec,
+    cancel: CancellationToken,
+    on_output: &mut (dyn FnMut(ExecEvent) + Send),
+) -> Result<ExecOutcome, SandboxError> {
+    let driver = SeatbeltDriver::new();
+    let session_id = format!(
+        "ephemeral-{}",
+        NEXT_OS_SESSION.fetch_add(1, Ordering::Relaxed)
+    );
+    let handle = driver.prepare_session(&session_id, policy).await?;
+    let result = driver.exec(&handle, spec, cancel, on_output).await;
+    let _ = driver.destroy(&handle).await;
+    result
+}

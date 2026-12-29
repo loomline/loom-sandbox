@@ -1,0 +1,345 @@
+//! Acceptance tests: symlink escape interception, `.git`/`.loom` write
+//! blocking, `~/.ssh` read blocking, search filtering, and fail-closed
+//! unavailable drivers.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use loom_core::CancellationToken;
+use loom_sandbox_core::{AuditLog, MockDriver, SandboxDriver, SandboxError, SandboxPolicy};
+use loom_sandbox_loom::{
+    SandboxFsBackend, SandboxSearchBackend, SandboxShellBackend, SandboxStats,
+};
+use loom_tools::fs::{FsBackend, FsWriteOptions};
+use loom_tools::search::{GlobRequest, GrepRequest, SearchBackend};
+use loom_tools::shell::{ShellBackend, ShellExecOutput, ShellExecRequest};
+
+fn workspace() -> tempfile::TempDir {
+    tempfile::tempdir().expect("temp workspace")
+}
+
+#[tokio::test]
+async fn symlink_escape_is_denied_for_fs_read_and_write() {
+    let ws = workspace();
+    let outside = workspace();
+    let secret = outside.path().join("secret.txt");
+    std::fs::write(&secret, b"top secret").unwrap();
+
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&secret, ws.path().join("link.txt")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside.path(), ws.path().join("dirlink")).unwrap();
+
+    let policy = SandboxPolicy::workspace_default(ws.path());
+    let backend = SandboxFsBackend::new(policy);
+    let cancel = CancellationToken::new();
+
+    #[cfg(unix)]
+    {
+        let err = backend
+            .read_bytes(&ws.path().join("link.txt"), cancel.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("[sandbox-denied:read]"),
+            "unexpected error: {}",
+            err.message
+        );
+
+        let err = backend
+            .read_bytes(&ws.path().join("dirlink/secret.txt"), cancel.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("[sandbox-denied:read]"),
+            "{}",
+            err.message
+        );
+
+        let opts = FsWriteOptions::new(ws.path(), "link.txt");
+        let err = backend
+            .write_atomic(&ws.path().join("link.txt"), b"pwn", opts, cancel.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("[sandbox-denied:write]"),
+            "{}",
+            err.message
+        );
+        assert_eq!(std::fs::read(&secret).unwrap(), b"top secret");
+    }
+    // Regular files still work through the no-follow opener.
+    backend
+        .write_atomic(
+            &ws.path().join("ok.txt"),
+            b"hello",
+            FsWriteOptions::new(ws.path(), "ok.txt"),
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        backend
+            .read_bytes(&ws.path().join("ok.txt"), cancel)
+            .await
+            .unwrap(),
+        b"hello"
+    );
+}
+
+#[tokio::test]
+async fn git_loom_and_env_writes_are_blocked() {
+    let ws = workspace();
+    std::fs::create_dir_all(ws.path().join(".git/hooks")).unwrap();
+    std::fs::create_dir_all(ws.path().join(".loom")).unwrap();
+    let backend = SandboxFsBackend::new(SandboxPolicy::workspace_default(ws.path()));
+    let cancel = CancellationToken::new();
+
+    for rel in [
+        ".git/hooks/pre-commit",
+        ".loom/state.json",
+        ".env",
+        ".env.local",
+    ] {
+        let path = ws.path().join(rel);
+        let err = backend
+            .write_atomic(
+                &path,
+                b"x",
+                FsWriteOptions::new(ws.path(), rel),
+                cancel.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("[sandbox-denied:write]"),
+            "{rel}: {}",
+            err.message
+        );
+        assert!(!path.exists(), "{rel} must not be created");
+    }
+}
+
+#[tokio::test]
+async fn ssh_private_paths_are_read_denied() {
+    let ws = workspace();
+    let policy = SandboxPolicy::workspace_default(ws.path());
+    let backend = SandboxFsBackend::new(policy);
+    let cancel = CancellationToken::new();
+    if let Some(home) = std::env::var_os("HOME") {
+        let key = PathBuf::from(home).join(".ssh/id_rsa");
+        let err = backend.read_bytes(&key, cancel).await.unwrap_err();
+        assert!(
+            err.message.contains("[sandbox-denied:read]"),
+            "{}",
+            err.message
+        );
+    }
+}
+
+#[tokio::test]
+async fn read_only_mode_blocks_writes_but_allows_reads() {
+    let ws = workspace();
+    std::fs::write(ws.path().join("a.txt"), b"abc").unwrap();
+    let backend = SandboxFsBackend::new(SandboxPolicy::read_only(ws.path()));
+    let cancel = CancellationToken::new();
+    assert_eq!(
+        backend
+            .read_bytes(&ws.path().join("a.txt"), cancel.clone())
+            .await
+            .unwrap(),
+        b"abc"
+    );
+    let err = backend
+        .write_atomic(
+            &ws.path().join("b.txt"),
+            b"x",
+            FsWriteOptions::new(ws.path(), "b.txt"),
+            cancel,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.message.contains("[sandbox-denied:write]"),
+        "{}",
+        err.message
+    );
+}
+
+#[tokio::test]
+async fn search_backend_skips_symlinks_and_denied_paths() {
+    let ws = workspace();
+    let outside = workspace();
+    std::fs::write(outside.path().join("secret.txt"), b"needle").unwrap();
+    std::fs::create_dir_all(ws.path().join(".git")).unwrap();
+    std::fs::write(ws.path().join(".git/config"), b"needle").unwrap();
+    std::fs::write(ws.path().join("visible.txt"), b"needle here").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        outside.path().join("secret.txt"),
+        ws.path().join("escape.txt"),
+    )
+    .unwrap();
+
+    let stats = Arc::new(SandboxStats::new());
+    let backend = SandboxSearchBackend::new(SandboxPolicy::workspace_default(ws.path()))
+        .with_stats(Arc::clone(&stats));
+    let cancel = CancellationToken::new();
+
+    let result = backend
+        .glob(
+            GlobRequest {
+                root: ws.path().to_path_buf(),
+                pattern: "**/*.txt".into(),
+                path: None,
+            },
+            cancel.clone(),
+        )
+        .await;
+    let text = result
+        .content
+        .iter()
+        .map(|c| match c {
+            loom_core::ContentBlock::Text { text } => text.clone(),
+            _ => String::new(),
+        })
+        .collect::<String>();
+    assert!(text.contains("visible.txt"), "{text}");
+    assert!(!text.contains("escape.txt"), "{text}");
+
+    let result = backend
+        .grep(
+            GrepRequest {
+                root: ws.path().to_path_buf(),
+                pattern: "needle".into(),
+                path: None,
+                glob: None,
+            },
+            cancel,
+        )
+        .await;
+    let text = result
+        .content
+        .iter()
+        .map(|c| match c {
+            loom_core::ContentBlock::Text { text } => text.clone(),
+            _ => String::new(),
+        })
+        .collect::<String>();
+    assert!(text.contains("visible.txt:1:needle here"), "{text}");
+    assert!(!text.contains("secret.txt"), "{text}");
+}
+
+#[tokio::test]
+async fn shell_backend_routes_through_driver_and_denials_are_audited() {
+    let ws = workspace();
+    let state = tempfile::tempdir().unwrap();
+    let audit = Arc::new(AuditLog::new(state.path(), "backend-session"));
+    let stats = Arc::new(SandboxStats::new());
+    let driver = Arc::new(MockDriver::new());
+    let policy = SandboxPolicy::workspace_default(ws.path());
+    let shell =
+        SandboxShellBackend::with_session_id(driver.clone(), policy.clone(), "backend-session")
+            .with_audit(Arc::clone(&audit))
+            .with_stats(Arc::clone(&stats));
+
+    let mut seen = String::new();
+    let mut sink = |_stream, text: &str| seen.push_str(text);
+    let outcome = shell
+        .exec(
+            ShellExecRequest {
+                command: "echo hi".into(),
+                workdir: ws.path().to_path_buf(),
+                timeout: None,
+            },
+            CancellationToken::new(),
+            &mut sink,
+        )
+        .await
+        .unwrap();
+    match outcome {
+        ShellExecOutput::Exited {
+            output, exit_code, ..
+        } => {
+            assert_eq!(exit_code, Some(0));
+            assert!(output.contains("mock-exec: echo hi"));
+        }
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+    assert!(seen.contains("mock-exec"));
+    assert_eq!(driver.exec_call_count(), 1);
+
+    // Workdir outside scope is denied fail-closed.
+    let mut sink = |_stream, _text: &str| {};
+    let err = shell
+        .exec(
+            ShellExecRequest {
+                command: "pwd".into(),
+                workdir: PathBuf::from("/etc"),
+                timeout: None,
+            },
+            CancellationToken::new(),
+            &mut sink,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("[sandbox-denied:read]"), "{err}");
+    assert_eq!(stats.read(), 1);
+
+    let fs = SandboxFsBackend::new(policy.clone())
+        .with_audit(Arc::clone(&audit))
+        .with_stats(Arc::clone(&stats));
+    let err = fs
+        .write_atomic(
+            &ws.path().join(".git/HEAD"),
+            b"x",
+            FsWriteOptions::new(ws.path(), ".git/HEAD"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("[sandbox-denied:write]"));
+    assert_eq!(stats.write(), 1);
+    let records = audit.read_all().unwrap();
+    assert!(records.len() >= 2);
+    assert!(
+        records
+            .iter()
+            .any(|r| r.target.as_deref().is_some_and(|t| t.contains(".git")))
+    );
+}
+
+#[tokio::test]
+async fn unavailable_driver_is_fail_closed_for_shell() {
+    let ws = workspace();
+    let driver = Arc::new(MockDriver::unavailable("seatbelt unavailable"));
+    let shell = SandboxShellBackend::new(driver, SandboxPolicy::workspace_default(ws.path()));
+    let mut sink = |_stream, _text: &str| {};
+    let err = shell
+        .exec(
+            ShellExecRequest {
+                command: "echo hi".into(),
+                workdir: ws.path().to_path_buf(),
+                timeout: None,
+            },
+            CancellationToken::new(),
+            &mut sink,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("unavailable"), "{err}");
+
+    let err = MockDriver::unavailable("no driver")
+        .prepare_session("s", &SandboxPolicy::workspace_default(ws.path()))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SandboxError::Unavailable(_)));
+}
+
+#[test]
+fn stats_footer_format() {
+    let stats = SandboxStats::new();
+    stats.record(loom_sandbox_core::DenyKind::Read);
+    stats.record(loom_sandbox_core::DenyKind::Network);
+    assert_eq!(stats.footer_count(), "2 (r:1 w:0 net:1)");
+}

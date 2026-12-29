@@ -1,0 +1,553 @@
+//! Declarative sandbox policy model and path-matching helpers.
+
+use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+/// Isolation mode for filesystem writes inside a sandbox session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxMode {
+    ReadOnly,
+    WorkspaceWrite,
+    DangerFullAccess,
+}
+
+impl SandboxMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "ro",
+            Self::WorkspaceWrite => "ws",
+            Self::DangerFullAccess => "off",
+        }
+    }
+
+    pub fn parse(input: &str) -> Option<Self> {
+        match input.trim().to_ascii_lowercase().as_str() {
+            "ro" | "read-only" | "read_only" | "readonly" => Some(Self::ReadOnly),
+            "ws" | "workspace-write" | "workspace_write" | "workspacewrite" => {
+                Some(Self::WorkspaceWrite)
+            }
+            "off" | "danger" | "danger-full-access" | "danger_full_access" => {
+                Some(Self::DangerFullAccess)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn allows_writes(self) -> bool {
+        !matches!(self, Self::ReadOnly)
+    }
+}
+
+/// Strategy for exposing the host workspace into a container or micro-VM sandbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceMountMode {
+    BindMount,
+    IsolatedCopy,
+    Overlay,
+}
+
+impl WorkspaceMountMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BindMount => "bind",
+            Self::IsolatedCopy => "copy",
+            Self::Overlay => "overlay",
+        }
+    }
+}
+
+/// Outbound network policy enforced by OS proxies or container/OpenSandbox egress gateways.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum NetworkPolicy {
+    Deny,
+    Allow,
+    Allowlist {
+        domains: Vec<String>,
+        #[serde(default)]
+        dynamic_approval: bool,
+    },
+}
+
+impl NetworkPolicy {
+    pub fn denies_all(&self) -> bool {
+        matches!(self, Self::Deny)
+    }
+
+    pub fn allows_all(&self) -> bool {
+        matches!(self, Self::Allow)
+    }
+}
+
+/// Environment variable scrubbing and placeholder credential binding policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvPolicy {
+    pub allow_vars: Vec<String>,
+    pub deny_patterns: Vec<String>,
+    /// Explicit bindings of host credential sources that are only injected by
+    /// the credential proxy, never exported into sandbox processes.
+    pub credentials: Vec<CredentialBinding>,
+}
+
+impl Default for EnvPolicy {
+    fn default() -> Self {
+        Self {
+            allow_vars: vec![
+                "PATH".to_string(),
+                "HOME".to_string(),
+                "LANG".to_string(),
+                "LC_ALL".to_string(),
+                "TERM".to_string(),
+                "TMPDIR".to_string(),
+                "USER".to_string(),
+            ],
+            deny_patterns: default_deny_env_patterns(),
+            credentials: Vec::new(),
+        }
+    }
+}
+
+impl EnvPolicy {
+    /// Returns `true` when `key` must never be exposed to a sandbox process.
+    pub fn is_denied(&self, key: &str) -> bool {
+        let upper = key.to_ascii_uppercase();
+        self.deny_patterns.iter().any(|pattern| {
+            let pattern = pattern.to_ascii_uppercase();
+            if let Some(prefix) = pattern.strip_suffix('*') {
+                upper.starts_with(prefix)
+            } else if let Some(suffix) = pattern.strip_prefix('*') {
+                upper.ends_with(suffix)
+            } else {
+                upper == pattern
+            }
+        })
+    }
+
+    /// Filter host environment down to the minimal allowlist, stripping any
+    /// sensitive variable regardless of the allowlist.
+    pub fn filter_env(
+        &self,
+        host: &BTreeMap<String, String>,
+        extra: &BTreeMap<String, String>,
+    ) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        for (key, value) in host {
+            if self.is_denied(key) {
+                continue;
+            }
+            if self
+                .allow_vars
+                .iter()
+                .any(|allowed| allowed == key || allowed == "*")
+            {
+                out.insert(key.clone(), value.clone());
+            }
+        }
+        for (key, value) in extra {
+            if !self.is_denied(key) {
+                out.insert(key.clone(), value.clone());
+            }
+        }
+        out
+    }
+}
+
+/// Credential binding source that the host proxy loads into memory; the
+/// sandbox only sees the placeholder token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CredentialBinding {
+    pub env_var: String,
+    pub placeholder: String,
+    pub allowed_hosts: Vec<String>,
+}
+
+/// Default host env variables that are never forwarded into a sandbox.
+pub fn default_deny_env_patterns() -> Vec<String> {
+    vec![
+        "*_API_KEY".into(),
+        "*_TOKEN".into(),
+        "*_SECRET".into(),
+        "*_PASSWORD".into(),
+        "*_CREDENTIALS".into(),
+        "AWS_*".into(),
+        "GH_TOKEN".into(),
+        "GITHUB_TOKEN".into(),
+        "ANTHROPIC_API_KEY".into(),
+        "OPENAI_API_KEY".into(),
+        "SSH_AUTH_SOCK".into(),
+    ]
+}
+
+/// Resource ceilings applied to sandboxed commands and sessions.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ResourceLimits {
+    pub max_memory_bytes: Option<u64>,
+    pub max_pids: Option<u32>,
+    pub max_output_bytes: Option<u64>,
+    pub max_timeout: Option<Duration>,
+    pub default_timeout: Option<Duration>,
+}
+
+/// Complete declarative policy for one sandbox session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxPolicy {
+    pub mode: SandboxMode,
+    pub workspace_root: PathBuf,
+    pub mount_mode: WorkspaceMountMode,
+    pub extra_read_paths: Vec<PathBuf>,
+    pub extra_write_paths: Vec<PathBuf>,
+    pub deny_read_paths: Vec<PathBuf>,
+    pub deny_write_paths: Vec<PathBuf>,
+    pub network: NetworkPolicy,
+    pub env: EnvPolicy,
+    pub limits: ResourceLimits,
+}
+
+impl SandboxPolicy {
+    /// Conservative workspace-write default: denies network and protects
+    /// `.git`/`.loom`/`.env*` from writes while blocking sensitive host
+    /// credential paths from reads.
+    pub fn workspace_default(workspace_root: impl Into<PathBuf>) -> Self {
+        let workspace_root = workspace_root.into();
+        let mut deny_write_paths = vec![
+            workspace_root.join(".git"),
+            workspace_root.join(".loom"),
+            workspace_root.join(".env*"),
+        ];
+        if let Some(home) = host_home() {
+            deny_write_paths.push(home.join(".ssh"));
+            deny_write_paths.push(home.join(".aws"));
+            deny_write_paths.push(home.join(".gnupg"));
+            deny_write_paths.push(home.join(".loom"));
+        }
+        Self {
+            mode: SandboxMode::WorkspaceWrite,
+            workspace_root,
+            mount_mode: WorkspaceMountMode::BindMount,
+            extra_read_paths: Vec::new(),
+            extra_write_paths: Vec::new(),
+            deny_read_paths: Self::default_deny_read_paths(),
+            deny_write_paths,
+            network: NetworkPolicy::Deny,
+            env: EnvPolicy::default(),
+            limits: ResourceLimits::default(),
+        }
+    }
+
+    /// Default sensitive host paths that sandboxed processes may never read.
+    pub fn default_deny_read_paths() -> Vec<PathBuf> {
+        let mut paths = vec![PathBuf::from("/etc/shadow"), PathBuf::from("/etc/sudoers")];
+        if let Some(home) = host_home() {
+            for rel in [
+                ".ssh",
+                ".aws",
+                ".gnupg",
+                ".config/gh",
+                ".loom/credentials.toml",
+                ".netrc",
+                ".git-credentials",
+            ] {
+                paths.push(home.join(rel));
+            }
+        }
+        paths
+    }
+
+    /// Danger-full-access policy for explicit host execution (never silent).
+    pub fn danger_full_access(workspace_root: impl Into<PathBuf>) -> Self {
+        let mut policy = Self::workspace_default(workspace_root);
+        policy.mode = SandboxMode::DangerFullAccess;
+        policy.network = NetworkPolicy::Allow;
+        policy.deny_read_paths.clear();
+        policy.deny_write_paths.clear();
+        policy
+    }
+
+    /// Read-only policy rooted at `workspace_root`.
+    pub fn read_only(workspace_root: impl Into<PathBuf>) -> Self {
+        let mut policy = Self::workspace_default(workspace_root);
+        policy.mode = SandboxMode::ReadOnly;
+        policy
+    }
+
+    pub fn with_network(mut self, network: NetworkPolicy) -> Self {
+        self.network = network;
+        self
+    }
+
+    pub fn with_extra_read_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.extra_read_paths.push(path.into());
+        self
+    }
+
+    pub fn with_extra_write_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.extra_write_paths.push(path.into());
+        self
+    }
+
+    pub fn with_deny_read_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.deny_read_paths.push(path.into());
+        self
+    }
+
+    pub fn with_deny_write_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.deny_write_paths.push(path.into());
+        self
+    }
+
+    /// True when `path` is explicitly denied for reads (honors `*` patterns).
+    pub fn is_read_denied(&self, path: &Path) -> bool {
+        path_matches_any(path, &self.deny_read_paths)
+    }
+
+    /// True when `path` is explicitly denied for writes (honors `*` patterns).
+    pub fn is_write_denied(&self, path: &Path) -> bool {
+        path_matches_any(path, &self.deny_write_paths)
+    }
+
+    /// True when `path` is inside `workspace_root` or `extra_read_paths`.
+    pub fn read_scope_contains(&self, path: &Path) -> bool {
+        prefix_contains(&self.workspace_root, path)
+            || self
+                .extra_read_paths
+                .iter()
+                .any(|root| prefix_contains(root, path))
+    }
+
+    /// True when `path` is inside `workspace_root` or `extra_write_paths`.
+    pub fn write_scope_contains(&self, path: &Path) -> bool {
+        prefix_contains(&self.workspace_root, path)
+            || self
+                .extra_write_paths
+                .iter()
+                .any(|root| prefix_contains(root, path))
+    }
+
+    /// Validate a read path against the policy, returning the deny kind and a
+    /// human-readable hint when blocked.
+    pub fn check_read(&self, path: &Path) -> Result<(), (DenyKind, String)> {
+        if self.is_read_denied(path) {
+            return Err((
+                DenyKind::Read,
+                format!("path {} is on the sandbox deny-read list", path.display()),
+            ));
+        }
+        if !self.read_scope_contains(path) {
+            return Err((
+                DenyKind::Read,
+                format!("path {} is outside the sandbox read scope", path.display()),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validate a write path against the policy.
+    pub fn check_write(&self, path: &Path) -> Result<(), (DenyKind, String)> {
+        if !self.mode.allows_writes() {
+            return Err((
+                DenyKind::Write,
+                format!(
+                    "sandbox mode {} forbids writes to {}",
+                    self.mode.as_str(),
+                    path.display()
+                ),
+            ));
+        }
+        if self.is_write_denied(path) || self.is_read_denied(path) {
+            return Err((
+                DenyKind::Write,
+                format!("path {} is on the sandbox deny-write list", path.display()),
+            ));
+        }
+        if !self.write_scope_contains(path) {
+            return Err((
+                DenyKind::Write,
+                format!("path {} is outside the sandbox write scope", path.display()),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Category of sandbox denial used in structured `[sandbox-denied:<kind>]` errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DenyKind {
+    Read,
+    Write,
+    Network,
+    Lifetime,
+    Escalation,
+}
+
+impl DenyKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::Network => "network",
+            Self::Lifetime => "lifetime",
+            Self::Escalation => "escalation",
+        }
+    }
+
+    /// Short label used in the TUI footer counters (`r`, `w`, `net`).
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Read => "r",
+            Self::Write => "w",
+            Self::Network => "net",
+            Self::Lifetime | Self::Escalation => "other",
+        }
+    }
+}
+
+fn host_home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Lexically normalize a path without touching the filesystem.
+pub fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => out.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push("..");
+                }
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    out
+}
+
+/// Returns `true` when `path` equals `root` or lies beneath it.
+pub fn prefix_contains(root: &Path, path: &Path) -> bool {
+    let root = normalize_lexical(root);
+    let path = normalize_lexical(path);
+    path.starts_with(&root)
+}
+
+/// Match `path` against denial entries; entries may end with `*` to match a
+/// filename or suffix prefix (e.g. `<workspace>/.env*`).
+pub fn path_matches_any(path: &Path, denied: &[PathBuf]) -> bool {
+    let path = normalize_lexical(path);
+    let path_str = path.to_string_lossy().replace('\\', "/");
+    for entry in denied {
+        let raw = entry.to_string_lossy().replace('\\', "/");
+        if let Some(prefix) = raw.strip_suffix('*') {
+            let prefix_path = normalize_lexical(Path::new(prefix));
+            let prefix_str = prefix_path.to_string_lossy().replace('\\', "/");
+            if path_str.starts_with(&prefix_str) {
+                return true;
+            }
+        } else if prefix_contains(entry, &path) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Redact common secret-bearing key/value pairs from a string before audit persistence.
+pub fn redact_secrets(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut redact_next = false;
+    let mut chars = text.split_inclusive(|c: char| {
+        c.is_whitespace() || c == '=' || c == ':' || c == ',' || c == '&'
+    });
+    for chunk in chars.by_ref() {
+        let trimmed = chunk.trim_end_matches([' ', ',', '\t']);
+        if redact_next {
+            let suffix = &chunk[trimmed.len()..];
+            out.push_str("[REDACTED]");
+            out.push_str(suffix);
+            redact_next = false;
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let marker = lower.contains("api_key")
+            || lower.contains("apikey")
+            || lower.contains("token")
+            || lower.contains("secret")
+            || lower.contains("password")
+            || lower.contains("authorization");
+        out.push_str(chunk);
+        if marker && (chunk.ends_with('=') || chunk.ends_with(':')) {
+            redact_next = true;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_default_denies_network_and_protects_paths() {
+        let policy = SandboxPolicy::workspace_default("/tmp/demo");
+        assert_eq!(policy.mode, SandboxMode::WorkspaceWrite);
+        assert_eq!(policy.network, NetworkPolicy::Deny);
+        assert!(policy.is_write_denied(Path::new("/tmp/demo/.git/hooks/pre-commit")));
+        assert!(policy.is_write_denied(Path::new("/tmp/demo/.loom/state")));
+        assert!(policy.is_write_denied(Path::new("/tmp/demo/.env")));
+        assert!(!policy.is_write_denied(Path::new("/tmp/demo/src/main.rs")));
+    }
+
+    #[test]
+    fn check_write_respects_read_only_mode_and_scope() {
+        let policy = SandboxPolicy::read_only("/tmp/demo");
+        let err = policy.check_write(Path::new("/tmp/demo/a")).unwrap_err();
+        assert_eq!(err.0, DenyKind::Write);
+
+        let policy = SandboxPolicy::workspace_default("/tmp/demo");
+        let err = policy.check_write(Path::new("/etc/passwd")).unwrap_err();
+        assert_eq!(err.0, DenyKind::Write);
+        assert!(policy.check_write(Path::new("/tmp/demo/a")).is_ok());
+    }
+
+    #[test]
+    fn env_filter_strips_secrets_even_if_allowlisted() {
+        let mut policy = EnvPolicy::default();
+        policy.allow_vars.push("*".into());
+        let mut env = BTreeMap::new();
+        env.insert("PATH".into(), "/usr/bin".into());
+        env.insert("ANTHROPIC_API_KEY".into(), "sk-live".into());
+        env.insert("AWS_SECRET_ACCESS_KEY".into(), "aws".into());
+        let filtered = policy.filter_env(&env, &BTreeMap::new());
+        assert_eq!(filtered.get("PATH").map(String::as_str), Some("/usr/bin"));
+        assert!(!filtered.contains_key("ANTHROPIC_API_KEY"));
+        assert!(!filtered.contains_key("AWS_SECRET_ACCESS_KEY"));
+    }
+
+    #[test]
+    fn deny_read_defaults_block_ssh() {
+        let policy = SandboxPolicy::workspace_default("/tmp/demo");
+        if let Some(home) = host_home() {
+            let ssh = home.join(".ssh/id_rsa");
+            assert!(policy.is_read_denied(&ssh));
+            let err = policy.check_read(&ssh).unwrap_err();
+            assert_eq!(err.0, DenyKind::Read);
+        }
+    }
+
+    #[test]
+    fn redact_secrets_masks_values() {
+        let redacted = redact_secrets("API_KEY=sk-secret TOKEN: abc");
+        assert!(!redacted.contains("sk-secret"));
+        assert!(!redacted.contains("abc\n"));
+        assert!(redacted.contains("[REDACTED]"));
+    }
+}

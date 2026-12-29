@@ -1,11 +1,242 @@
 //! Container and micro-VM sandbox drivers (Docker and OpenSandbox).
 
-use async_trait::async_trait;
-use loom_sandbox_core::{SandboxDriver, SandboxError, SandboxHandle, SandboxPolicy};
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-/// Placeholder Docker sandbox driver; fails closed until container backend is implemented.
-#[derive(Debug, Default)]
-pub struct DockerDriver;
+use async_trait::async_trait;
+use loom_core::CancellationToken;
+use loom_sandbox_core::{
+    ApplyFilter, ExecEvent, ExecOutcome, ExecSpec, FsMetadata, NetworkPolicy, SandboxDriver,
+    SandboxError, SandboxHandle, SandboxMode, SandboxPolicy, SearchMatch, SearchQuery,
+    WorkspaceMountMode, normalize_lexical,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::Command;
+
+static NEXT_CONTAINER_ID: AtomicU64 = AtomicU64::new(0);
+const CONTAINER_WORKSPACE: &str = "/workspace";
+
+fn canonicalize_with_missing(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut current = abs.clone();
+    let mut suffix = Vec::new();
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(&current) {
+            let mut resolved = canon;
+            for part in suffix.into_iter().rev() {
+                resolved.push(part);
+            }
+            return normalize_lexical(&resolved);
+        }
+        match current.file_name().map(|n| n.to_os_string()) {
+            Some(name) => {
+                let Some(parent) = current.parent().map(Path::to_path_buf) else {
+                    break;
+                };
+                if parent == current {
+                    break;
+                }
+                suffix.push(name);
+                current = parent;
+            }
+            None => break,
+        }
+    }
+    normalize_lexical(&abs)
+}
+
+struct DockerSession {
+    container: String,
+    policy: SandboxPolicy,
+    isolated_dir: Option<PathBuf>,
+    base_snapshot: BTreeMap<PathBuf, Vec<u8>>,
+    tracked_pids: Arc<Mutex<Vec<u32>>>,
+}
+
+/// Docker container driver; fails closed when the Docker daemon is unavailable.
+pub struct DockerDriver {
+    docker_bin: String,
+    image: String,
+    state_dir: PathBuf,
+    sessions: Mutex<HashMap<String, DockerSession>>,
+}
+
+impl std::fmt::Debug for DockerDriver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DockerDriver")
+            .field("image", &self.image)
+            .finish()
+    }
+}
+
+impl Default for DockerDriver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DockerDriver {
+    pub fn new() -> Self {
+        Self {
+            docker_bin: "docker".to_string(),
+            image: "debian:bookworm-slim".to_string(),
+            state_dir: std::env::temp_dir().join("loom-sandbox-docker"),
+            sessions: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn with_image(mut self, image: impl Into<String>) -> Self {
+        self.image = image.into();
+        self
+    }
+
+    pub fn with_state_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.state_dir = dir.into();
+        self
+    }
+
+    pub fn with_docker_bin(mut self, bin: impl Into<String>) -> Self {
+        self.docker_bin = bin.into();
+        self
+    }
+
+    fn session<T>(
+        &self,
+        handle: &SandboxHandle,
+        f: impl FnOnce(&DockerSession) -> Result<T, SandboxError>,
+    ) -> Result<T, SandboxError> {
+        let guard = self
+            .sessions
+            .lock()
+            .map_err(|_| SandboxError::execution("docker session lock poisoned"))?;
+        let session = guard.get(&handle.session_id).ok_or_else(|| {
+            SandboxError::execution(format!("unknown docker session {}", handle.session_id))
+        })?;
+        f(session)
+    }
+
+    async fn docker_output(&self, args: &[String]) -> Result<std::process::Output, SandboxError> {
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            Command::new(&self.docker_bin).args(args).output(),
+        )
+        .await
+        .map_err(|_| SandboxError::execution("docker command timed out"))?
+        .map_err(|err| SandboxError::execution(format!("run {}: {err}", self.docker_bin)))
+    }
+
+    async fn container_output(
+        &self,
+        container: &str,
+        args: &[String],
+    ) -> Result<std::process::Output, SandboxError> {
+        let mut full = vec!["exec".to_string(), container.to_string()];
+        full.extend(args.iter().cloned());
+        self.docker_output(&full).await
+    }
+
+    fn map_path(session: &DockerSession, path: &Path) -> Result<String, SandboxError> {
+        let normalized = normalize_lexical(path);
+        if let Ok(relative) = normalized.strip_prefix(&session.policy.workspace_root) {
+            if relative.as_os_str().is_empty() {
+                return Ok(CONTAINER_WORKSPACE.to_string());
+            }
+            return Ok(format!(
+                "{CONTAINER_WORKSPACE}/{}",
+                relative.to_string_lossy()
+            ));
+        }
+        let raw = normalized.to_string_lossy().into_owned();
+        if raw == CONTAINER_WORKSPACE || raw.starts_with(&format!("{CONTAINER_WORKSPACE}/")) {
+            return Ok(raw);
+        }
+        Err(SandboxError::denied(
+            loom_sandbox_core::DenyKind::Read,
+            normalized.display().to_string(),
+            "path is outside the mounted container workspace",
+        ))
+    }
+}
+
+fn copy_tree(src: &Path, dst: &Path) -> Result<(), SandboxError> {
+    fn inner(src: &Path, dst: &Path, root: bool) -> Result<(), SandboxError> {
+        std::fs::create_dir_all(dst)
+            .map_err(|err| SandboxError::execution(format!("create {}: {err}", dst.display())))?;
+        let entries = std::fs::read_dir(src)
+            .map_err(|err| SandboxError::execution(format!("read {}: {err}", src.display())))?;
+        for entry in entries {
+            let entry = entry.map_err(|err| SandboxError::execution(err.to_string()))?;
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if root && (name_str == ".git" || name_str == ".loom") {
+                continue;
+            }
+            let file_type = entry
+                .file_type()
+                .map_err(|err| SandboxError::execution(err.to_string()))?;
+            let from = entry.path();
+            let to = dst.join(&name);
+            if file_type.is_symlink() {
+                continue;
+            }
+            if file_type.is_dir() {
+                inner(&from, &to, false)?;
+            } else if file_type.is_file() {
+                std::fs::copy(&from, &to).map_err(|err| {
+                    SandboxError::execution(format!(
+                        "copy {} to {}: {err}",
+                        from.display(),
+                        to.display()
+                    ))
+                })?;
+            }
+        }
+        Ok(())
+    }
+    inner(src, dst, true)
+}
+
+fn snapshot_tree(root: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>, SandboxError> {
+    fn inner(
+        root: &Path,
+        current: &Path,
+        out: &mut BTreeMap<PathBuf, Vec<u8>>,
+    ) -> Result<(), SandboxError> {
+        for entry in
+            std::fs::read_dir(current).map_err(|err| SandboxError::execution(err.to_string()))?
+        {
+            let entry = entry.map_err(|err| SandboxError::execution(err.to_string()))?;
+            let file_type = entry
+                .file_type()
+                .map_err(|err| SandboxError::execution(err.to_string()))?;
+            let path = entry.path();
+            if file_type.is_dir() {
+                inner(root, &path, out)?;
+            } else if file_type.is_file() {
+                let relative = path
+                    .strip_prefix(root)
+                    .map_err(|err| SandboxError::execution(err.to_string()))?
+                    .to_path_buf();
+                let bytes =
+                    std::fs::read(&path).map_err(|err| SandboxError::execution(err.to_string()))?;
+                out.insert(relative, bytes);
+            }
+        }
+        Ok(())
+    }
+    let mut out = BTreeMap::new();
+    inner(root, root, &mut out)?;
+    Ok(out)
+}
 
 #[async_trait]
 impl SandboxDriver for DockerDriver {
@@ -13,22 +244,754 @@ impl SandboxDriver for DockerDriver {
         "docker"
     }
 
-    async fn prepare_session(
-        &self,
-        _session_id: &str,
-        _policy: &SandboxPolicy,
-    ) -> Result<SandboxHandle, SandboxError> {
-        Err(SandboxError::Unavailable(
-            "docker sandbox driver not yet implemented".to_string(),
-        ))
+    async fn probe(&self) -> Result<(), SandboxError> {
+        let info = self
+            .docker_output(&["info".to_string()])
+            .await
+            .map_err(|err| SandboxError::Unavailable(format!("docker unavailable: {err}")))?;
+        if !info.status.success() {
+            return Err(SandboxError::Unavailable(format!(
+                "docker daemon unavailable: {}",
+                String::from_utf8_lossy(&info.stderr).trim()
+            )));
+        }
+        Ok(())
     }
 
-    async fn destroy(&self, _handle: &SandboxHandle) -> Result<(), SandboxError> {
+    async fn prepare_session(
+        &self,
+        session_id: &str,
+        policy: &SandboxPolicy,
+    ) -> Result<SandboxHandle, SandboxError> {
+        self.probe().await?;
+        if let NetworkPolicy::Allowlist { .. } = &policy.network {
+            return Err(SandboxError::Unavailable(
+                "docker driver allowlist networking requires an egress proxy bridge (not configured)"
+                    .into(),
+            ));
+        }
+        let host_workspace = canonicalize_with_missing(&policy.workspace_root);
+        if !host_workspace.is_dir() {
+            return Err(SandboxError::execution(format!(
+                "workspace root {} does not exist",
+                host_workspace.display()
+            )));
+        }
+        let mut canonical_policy = policy.clone();
+        canonical_policy.workspace_root = host_workspace.clone();
+        canonical_policy.deny_read_paths = policy
+            .deny_read_paths
+            .iter()
+            .map(|p| canonicalize_with_missing(p))
+            .collect();
+        canonical_policy.deny_write_paths = policy
+            .deny_write_paths
+            .iter()
+            .map(|p| canonicalize_with_missing(p))
+            .collect();
+
+        let id = NEXT_CONTAINER_ID.fetch_add(1, Ordering::Relaxed);
+        let safe: String = session_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let container = format!("loom-sandbox-{safe}-{}-{id}", std::process::id());
+
+        let mut mounts: Vec<String> = Vec::new();
+        let mut isolated_dir = None;
+        let mut base_snapshot = BTreeMap::new();
+        let mount_source = match canonical_policy.mount_mode {
+            WorkspaceMountMode::BindMount => host_workspace.clone(),
+            WorkspaceMountMode::IsolatedCopy => {
+                let dir = self.state_dir.join(&safe).join(format!("workspace-{id}"));
+                if dir.exists() {
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+                copy_tree(&host_workspace, &dir)?;
+                base_snapshot = snapshot_tree(&dir)?;
+                isolated_dir = Some(dir.clone());
+                dir
+            }
+            WorkspaceMountMode::Overlay => {
+                if cfg!(target_os = "linux") {
+                    let dir = self.state_dir.join(&safe).join(format!("overlay-{id}"));
+                    if dir.exists() {
+                        let _ = std::fs::remove_dir_all(&dir);
+                    }
+                    copy_tree(&host_workspace, &dir)?;
+                    base_snapshot = snapshot_tree(&dir)?;
+                    isolated_dir = Some(dir.clone());
+                    dir
+                } else {
+                    return Err(SandboxError::Unavailable(
+                        "overlay workspace mount is only supported by the Linux container driver"
+                            .into(),
+                    ));
+                }
+            }
+        };
+        mounts.push("-v".into());
+        mounts.push(format!(
+            "{}:{CONTAINER_WORKSPACE}{}",
+            mount_source.display(),
+            if canonical_policy.mode == SandboxMode::ReadOnly {
+                ":ro"
+            } else {
+                ""
+            }
+        ));
+        if matches!(canonical_policy.mount_mode, WorkspaceMountMode::BindMount) {
+            for denied in &canonical_policy.deny_write_paths {
+                let raw = denied.to_string_lossy();
+                if raw.ends_with('*') {
+                    continue;
+                }
+                if denied.starts_with(&host_workspace)
+                    && denied.exists()
+                    && let Ok(rel) = denied.strip_prefix(&host_workspace)
+                {
+                    mounts.push("-v".into());
+                    mounts.push(format!(
+                        "{}:{CONTAINER_WORKSPACE}/{}:ro",
+                        denied.display(),
+                        rel.to_string_lossy()
+                    ));
+                }
+            }
+        }
+        for read_path in &canonical_policy.extra_read_paths {
+            if read_path.exists() {
+                mounts.push("-v".into());
+                mounts.push(format!(
+                    "{}:{}:ro",
+                    read_path.display(),
+                    read_path.display()
+                ));
+            }
+        }
+        for write_path in &canonical_policy.extra_write_paths {
+            if write_path.exists() {
+                mounts.push("-v".into());
+                mounts.push(format!("{}:{}", write_path.display(), write_path.display()));
+            }
+        }
+
+        let mut args = vec![
+            "run".to_string(),
+            "-d".to_string(),
+            "--name".to_string(),
+            container.clone(),
+            "--cap-drop=ALL".to_string(),
+            "--security-opt=no-new-privileges".to_string(),
+            "--read-only".to_string(),
+            "--tmpfs".to_string(),
+            "/tmp:rw,noexec,nosuid,size=64m".to_string(),
+            "--workdir".to_string(),
+            CONTAINER_WORKSPACE.to_string(),
+        ];
+        if canonical_policy.network.denies_all() {
+            args.push("--network=none".to_string());
+        }
+        args.extend(mounts);
+        args.push("--entrypoint".to_string());
+        args.push("/bin/sh".to_string());
+        args.push(self.image.clone());
+        args.push("-c".to_string());
+        args.push("sleep infinity".to_string());
+        let output = self.docker_output(&args).await?;
+        if !output.status.success() {
+            if let Some(dir) = &isolated_dir {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+            return Err(SandboxError::execution(format!(
+                "docker run failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        let mut guard = self
+            .sessions
+            .lock()
+            .map_err(|_| SandboxError::execution("docker session lock poisoned"))?;
+        guard.insert(
+            session_id.to_string(),
+            DockerSession {
+                container,
+                policy: canonical_policy,
+                isolated_dir,
+                base_snapshot,
+                tracked_pids: Arc::new(Mutex::new(Vec::new())),
+            },
+        );
+        Ok(SandboxHandle {
+            session_id: session_id.to_string(),
+            driver_name: self.name().to_string(),
+        })
+    }
+
+    async fn exec(
+        &self,
+        handle: &SandboxHandle,
+        spec: ExecSpec,
+        cancel: CancellationToken,
+        on_output: &mut (dyn FnMut(ExecEvent) + Send),
+    ) -> Result<ExecOutcome, SandboxError> {
+        let (container, policy, tracked_pids) = self.session(handle, |session| {
+            Ok((
+                session.container.clone(),
+                session.policy.clone(),
+                Arc::clone(&session.tracked_pids),
+            ))
+        })?;
+        let host_env: BTreeMap<String, String> = std::env::vars().collect();
+        let env = policy.env.filter_env(&host_env, &spec.env);
+        let workdir = if spec.workdir.as_os_str().is_empty() {
+            CONTAINER_WORKSPACE.to_string()
+        } else {
+            let normalized = normalize_lexical(&spec.workdir);
+            if normalized.starts_with(&policy.workspace_root) {
+                let rel = normalized
+                    .strip_prefix(&policy.workspace_root)
+                    .unwrap_or(Path::new(""));
+                if rel.as_os_str().is_empty() {
+                    CONTAINER_WORKSPACE.to_string()
+                } else {
+                    format!("{CONTAINER_WORKSPACE}/{}", rel.to_string_lossy())
+                }
+            } else {
+                CONTAINER_WORKSPACE.to_string()
+            }
+        };
+        let mut cmd = Command::new(&self.docker_bin);
+        cmd.arg("exec").arg("-i").arg("-w").arg(&workdir);
+        for (key, value) in &env {
+            cmd.arg("-e").arg(format!("{key}={value}"));
+        }
+        cmd.arg(&container)
+            .arg("/bin/bash")
+            .arg("-c")
+            .arg(&spec.command);
+        cmd.stdin(std::process::Stdio::null());
+        cmd.stdout(std::process::Stdio::piped());
+        cmd.stderr(std::process::Stdio::piped());
+        cmd.kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let mut child = cmd
+            .spawn()
+            .map_err(|err| SandboxError::execution(format!("spawn docker exec: {err}")))?;
+        let pid = child.id();
+        if let Some(pid) = pid
+            && let Ok(mut pids) = tracked_pids.lock()
+        {
+            pids.push(pid);
+        }
+        let mut stdout = child.stdout.take();
+        let mut stderr = child.stderr.take();
+        let mut outcome = ExecOutcome::default();
+        let cancel_fut = cancel.cancelled();
+        tokio::pin!(cancel_fut);
+        let timeout = spec.timeout.or(policy.limits.default_timeout);
+        let timeout_fut = async {
+            match timeout {
+                Some(duration) => tokio::time::sleep(duration).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::pin!(timeout_fut);
+        let mut out_buf = String::new();
+        let mut err_buf = String::new();
+        let mut stdout_done = stdout.is_none();
+        let mut stderr_done = stderr.is_none();
+        let mut tmp_out = [0u8; 4096];
+        let mut tmp_err = [0u8; 4096];
+        let status = loop {
+            tokio::select! {
+                _ = &mut cancel_fut, if !outcome.cancelled && !outcome.timed_out => {
+                    outcome.cancelled = true;
+                    kill_process_group(pid);
+                }
+                _ = &mut timeout_fut, if !outcome.timed_out && !outcome.cancelled => {
+                    outcome.timed_out = true;
+                    kill_process_group(pid);
+                }
+                read = async {
+                    match stdout.as_mut() {
+                        Some(reader) => reader.read(&mut tmp_out).await,
+                        None => Ok(0),
+                    }
+                }, if !stdout_done => {
+                    match read {
+                        Ok(0) | Err(_) => stdout_done = true,
+                        Ok(n) => {
+                            let text = String::from_utf8_lossy(&tmp_out[..n]).into_owned();
+                            out_buf.push_str(&text);
+                            on_output(ExecEvent::Stdout(text));
+                        }
+                    }
+                }
+                read = async {
+                    match stderr.as_mut() {
+                        Some(reader) => reader.read(&mut tmp_err).await,
+                        None => Ok(0),
+                    }
+                }, if !stderr_done => {
+                    match read {
+                        Ok(0) | Err(_) => stderr_done = true,
+                        Ok(n) => {
+                            let text = String::from_utf8_lossy(&tmp_err[..n]).into_owned();
+                            err_buf.push_str(&text);
+                            on_output(ExecEvent::Stderr(text));
+                        }
+                    }
+                }
+                res = child.wait() => {
+                    match res {
+                        Ok(status) => break Some(status),
+                        Err(_) => break None,
+                    }
+                }
+            }
+        };
+        kill_process_group(pid);
+        if let Ok(mut pids) = tracked_pids.lock()
+            && let Some(pid) = pid
+        {
+            pids.retain(|p| *p != pid);
+        }
+        if let Some(status) = status {
+            outcome.exit_code = status.code();
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                outcome.signal = status.signal();
+            }
+        }
+        outcome.stdout = out_buf;
+        outcome.stderr = err_buf;
+        Ok(outcome)
+    }
+
+    async fn fs_read(
+        &self,
+        handle: &SandboxHandle,
+        path: &Path,
+        _cancel: CancellationToken,
+    ) -> Result<Vec<u8>, SandboxError> {
+        let (container, cpath) = self.session(handle, |session| {
+            session.policy.check_read(path).map_err(|(kind, hint)| {
+                SandboxError::denied(kind, path.display().to_string(), hint)
+            })?;
+            let cpath = DockerDriver::map_path(session, path)?;
+            Ok((session.container.clone(), cpath))
+        })?;
+        let output = self
+            .container_output(&container, &["/bin/cat".to_string(), cpath])
+            .await?;
+        if !output.status.success() {
+            return Err(SandboxError::execution(format!(
+                "container read failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        Ok(output.stdout)
+    }
+
+    async fn fs_write_atomic(
+        &self,
+        handle: &SandboxHandle,
+        path: &Path,
+        bytes: &[u8],
+        _cancel: CancellationToken,
+    ) -> Result<(), SandboxError> {
+        let (container, cpath) = self.session(handle, |session| {
+            session.policy.check_write(path).map_err(|(kind, hint)| {
+                SandboxError::denied(kind, path.display().to_string(), hint)
+            })?;
+            let cpath = DockerDriver::map_path(session, path)?;
+            Ok((session.container.clone(), cpath))
+        })?;
+        let dir = Path::new(&cpath)
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| CONTAINER_WORKSPACE.to_string());
+        let temp = format!("{cpath}.loom-tmp-{}", std::process::id());
+        let script = format!("mkdir -p '{dir}' && cat > '{temp}' && mv '{temp}' '{cpath}'");
+        let mut child = Command::new(&self.docker_bin)
+            .arg("exec")
+            .arg("-i")
+            .arg(&container)
+            .arg("/bin/sh")
+            .arg("-c")
+            .arg(script)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|err| SandboxError::execution(format!("spawn container write: {err}")))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(bytes)
+                .await
+                .map_err(|err| SandboxError::execution(format!("write container stdin: {err}")))?;
+        }
+        let output = child
+            .wait_with_output()
+            .await
+            .map_err(|err| SandboxError::execution(format!("wait container write: {err}")))?;
+        if !output.status.success() {
+            return Err(SandboxError::execution(format!(
+                "container write failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        Ok(())
+    }
+
+    async fn fs_metadata(
+        &self,
+        handle: &SandboxHandle,
+        path: &Path,
+        _cancel: CancellationToken,
+    ) -> Result<FsMetadata, SandboxError> {
+        let (container, cpath) = self.session(handle, |session| {
+            session.policy.check_read(path).map_err(|(kind, hint)| {
+                SandboxError::denied(kind, path.display().to_string(), hint)
+            })?;
+            let cpath = DockerDriver::map_path(session, path)?;
+            Ok((session.container.clone(), cpath))
+        })?;
+        let script = "if [ -L \"$1\" ]; then echo symlink; elif [ -d \"$1\" ]; then echo dir; elif [ -f \"$1\" ]; then wc -c < \"$1\"; else exit 44; fi";
+        let output = self
+            .container_output(
+                &container,
+                &[
+                    "/bin/sh".to_string(),
+                    "-c".to_string(),
+                    script.to_string(),
+                    "sh".to_string(),
+                    cpath,
+                ],
+            )
+            .await?;
+        if !output.status.success() {
+            return Err(SandboxError::execution(format!(
+                "container metadata failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let trimmed = text.trim();
+        if trimmed == "symlink" {
+            return Ok(FsMetadata {
+                len: 0,
+                is_file: false,
+                is_dir: false,
+                is_symlink: true,
+            });
+        }
+        if trimmed == "dir" {
+            return Ok(FsMetadata {
+                len: 0,
+                is_file: false,
+                is_dir: true,
+                is_symlink: false,
+            });
+        }
+        let len = trimmed.parse::<u64>().unwrap_or(0);
+        Ok(FsMetadata {
+            len,
+            is_file: true,
+            is_dir: false,
+            is_symlink: false,
+        })
+    }
+
+    async fn fs_search(
+        &self,
+        handle: &SandboxHandle,
+        query: SearchQuery,
+        _cancel: CancellationToken,
+    ) -> Result<Vec<SearchMatch>, SandboxError> {
+        let (container, base, pattern, glob_filter, is_grep) = self.session(handle, |session| {
+            let (root, pattern, path, glob, is_grep) = match &query {
+                SearchQuery::Glob {
+                    root,
+                    pattern,
+                    path,
+                } => (root, pattern.clone(), path.clone(), None, false),
+                SearchQuery::Grep {
+                    root,
+                    pattern,
+                    path,
+                    glob,
+                } => (root, pattern.clone(), path.clone(), glob.clone(), true),
+            };
+            let base_path = match path {
+                Some(path) => {
+                    let p = Path::new(&path);
+                    if p.is_absolute() {
+                        p.to_path_buf()
+                    } else {
+                        root.join(p)
+                    }
+                }
+                None => root.clone(),
+            };
+            let base = DockerDriver::map_path(session, &base_path)?;
+            Ok((session.container.clone(), base, pattern, glob, is_grep))
+        })?;
+        let mut matches = Vec::new();
+        if is_grep {
+            let output = self
+                .container_output(
+                    &container,
+                    &[
+                        "grep".to_string(),
+                        "-rnI".to_string(),
+                        "--".to_string(),
+                        pattern,
+                        base,
+                    ],
+                )
+                .await?;
+            for line in String::from_utf8_lossy(&output.stdout).lines() {
+                let mut parts = line.splitn(3, ':');
+                let (Some(path), Some(line_no), Some(text)) =
+                    (parts.next(), parts.next(), parts.next())
+                else {
+                    continue;
+                };
+                if glob_filter
+                    .as_deref()
+                    .is_some_and(|glob| !loom_sandbox_core::mock::glob_match(glob, path))
+                {
+                    continue;
+                }
+                matches.push(SearchMatch {
+                    path: path.to_string(),
+                    line_number: line_no.parse().ok(),
+                    line: Some(text.to_string()),
+                });
+            }
+        } else {
+            let output = self
+                .container_output(
+                    &container,
+                    &[
+                        "/usr/bin/find".to_string(),
+                        base.clone(),
+                        "-type".to_string(),
+                        "f".to_string(),
+                    ],
+                )
+                .await?;
+            for path in String::from_utf8_lossy(&output.stdout).lines() {
+                if path.contains("/.git/") || path.contains("/.loom/") {
+                    continue;
+                }
+                if loom_sandbox_core::mock::glob_match(&pattern, path) {
+                    matches.push(SearchMatch {
+                        path: path.to_string(),
+                        line_number: None,
+                        line: None,
+                    });
+                }
+            }
+        }
+        Ok(matches)
+    }
+
+    async fn pause(&self, handle: &SandboxHandle) -> Result<(), SandboxError> {
+        let container = self.session(handle, |session| Ok(session.container.clone()))?;
+        let output = self
+            .docker_output(&["pause".to_string(), container])
+            .await?;
+        if !output.status.success() {
+            return Err(SandboxError::execution(format!(
+                "docker pause failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        Ok(())
+    }
+
+    async fn resume(&self, handle: &SandboxHandle) -> Result<(), SandboxError> {
+        let container = self.session(handle, |session| Ok(session.container.clone()))?;
+        let output = self
+            .docker_output(&["unpause".to_string(), container])
+            .await?;
+        if !output.status.success() {
+            return Err(SandboxError::execution(format!(
+                "docker unpause failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        Ok(())
+    }
+
+    async fn diff_workspace(&self, handle: &SandboxHandle) -> Result<String, SandboxError> {
+        let (isolated_dir, base_snapshot) = self.session(handle, |session| {
+            let Some(dir) = session.isolated_dir.clone() else {
+                return Err(SandboxError::Unavailable(
+                    "workspace diff requires IsolatedCopy or Overlay mount mode".into(),
+                ));
+            };
+            Ok((dir, session.base_snapshot.clone()))
+        })?;
+        let current = snapshot_tree(&isolated_dir)?;
+        let mut lines = Vec::new();
+        for (path, bytes) in &current {
+            match base_snapshot.get(path) {
+                None => {
+                    lines.push(format!("A {}", path.display()));
+                    lines.push(format!("+ {}", String::from_utf8_lossy(bytes)));
+                }
+                Some(base) if base != bytes => {
+                    lines.push(format!("M {}", path.display()));
+                    lines.push(format!("+ {}", String::from_utf8_lossy(bytes)));
+                }
+                _ => {}
+            }
+        }
+        for path in base_snapshot.keys() {
+            if !current.contains_key(path) {
+                lines.push(format!("D {}", path.display()));
+            }
+        }
+        if lines.is_empty() {
+            Ok("no workspace changes".to_string())
+        } else {
+            Ok(lines.join("\n"))
+        }
+    }
+
+    async fn apply_workspace_diff(
+        &self,
+        handle: &SandboxHandle,
+        filter: ApplyFilter,
+    ) -> Result<String, SandboxError> {
+        if !filter.confirmed {
+            return Err(SandboxError::denied(
+                loom_sandbox_core::DenyKind::Escalation,
+                "apply",
+                "workspace apply requires explicit confirmation",
+            ));
+        }
+        let (isolated_dir, base_snapshot, policy) = self.session(handle, |session| {
+            let Some(dir) = session.isolated_dir.clone() else {
+                return Err(SandboxError::Unavailable(
+                    "workspace apply requires IsolatedCopy or Overlay mount mode".into(),
+                ));
+            };
+            Ok((dir, session.base_snapshot.clone(), session.policy.clone()))
+        })?;
+        let current = snapshot_tree(&isolated_dir)?;
+        let mut changed: Vec<PathBuf> = Vec::new();
+        for path in current.keys().chain(base_snapshot.keys()) {
+            if !changed.iter().any(|p| p == path) {
+                changed.push(path.clone());
+            }
+        }
+        // Conflict detection first (3-way base compare): never force merge.
+        for relative in &changed {
+            let host_path = policy.workspace_root.join(relative);
+            if path_is_protected(&policy, &host_path) {
+                continue;
+            }
+            let host_current = std::fs::read(&host_path).ok();
+            let base = base_snapshot.get(relative);
+            if host_current.is_some() != base.is_some() || host_current.as_ref() != base {
+                return Err(SandboxError::execution(format!(
+                    "apply conflict: host file {} changed concurrently since session base",
+                    host_path.display()
+                )));
+            }
+        }
+        let mut applied = Vec::new();
+        for relative in &changed {
+            let host_path = policy.workspace_root.join(relative);
+            if path_is_protected(&policy, &host_path) {
+                continue;
+            }
+            let new_bytes = current.get(relative);
+            let base = base_snapshot.get(relative);
+            if new_bytes == base {
+                continue;
+            }
+            match new_bytes {
+                Some(bytes) => {
+                    if let Some(parent) = host_path.parent() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|err| SandboxError::execution(err.to_string()))?;
+                    }
+                    let tmp = host_path.with_extension("loom-apply-tmp");
+                    std::fs::write(&tmp, bytes)
+                        .map_err(|err| SandboxError::execution(err.to_string()))?;
+                    std::fs::rename(&tmp, &host_path)
+                        .map_err(|err| SandboxError::execution(err.to_string()))?;
+                    applied.push(format!("applied {}", relative.display()));
+                }
+                None => {
+                    std::fs::remove_file(&host_path)
+                        .map_err(|err| SandboxError::execution(err.to_string()))?;
+                    applied.push(format!("removed {}", relative.display()));
+                }
+            }
+        }
+        if applied.is_empty() {
+            Ok("no workspace changes applied".to_string())
+        } else {
+            Ok(applied.join("\n"))
+        }
+    }
+
+    async fn destroy(&self, handle: &SandboxHandle) -> Result<(), SandboxError> {
+        let session = {
+            let mut guard = self
+                .sessions
+                .lock()
+                .map_err(|_| SandboxError::execution("docker session lock poisoned"))?;
+            guard.remove(&handle.session_id)
+        };
+        if let Some(session) = session {
+            let _ = self
+                .docker_output(&["rm".to_string(), "-f".to_string(), session.container])
+                .await;
+            if let Ok(mut pids) = session.tracked_pids.lock() {
+                for pid in pids.drain(..) {
+                    kill_process_group(Some(pid));
+                }
+            }
+            if let Some(dir) = session.isolated_dir {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
         Ok(())
     }
 }
 
-/// Placeholder OpenSandbox (Docker/K8s/Firecracker) driver; fails closed until wired.
+fn path_is_protected(policy: &SandboxPolicy, path: &Path) -> bool {
+    policy.is_write_denied(path) || policy.is_read_denied(path)
+}
+
+fn kill_process_group(pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(pid) = pid {
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
+/// Placeholder OpenSandbox (Docker/K8s/Firecracker) driver; remains fail-closed.
 #[derive(Debug, Default)]
 pub struct OpenSandboxDriver;
 
@@ -38,13 +1001,21 @@ impl SandboxDriver for OpenSandboxDriver {
         "opensandbox"
     }
 
+    async fn probe(&self) -> Result<(), SandboxError> {
+        Err(SandboxError::Unavailable(
+            "opensandbox driver is not configured (set an OpenSandbox endpoint to enable egress/credential vault integration)"
+                .into(),
+        ))
+    }
+
     async fn prepare_session(
         &self,
         _session_id: &str,
         _policy: &SandboxPolicy,
     ) -> Result<SandboxHandle, SandboxError> {
         Err(SandboxError::Unavailable(
-            "opensandbox driver not yet implemented".to_string(),
+            "opensandbox driver is not configured; failing closed instead of running unsandboxed"
+                .into(),
         ))
     }
 

@@ -1,29 +1,126 @@
-//! Native OS sandbox drivers (macOS Seatbelt, Linux bubblewrap/Landlock, Windows AppContainer).
+//! Native OS sandbox drivers: macOS Seatbelt (`sandbox-exec`), Linux
+//! `bubblewrap`, and fail-closed stubs for unsupported platforms.
 
-use async_trait::async_trait;
-use loom_sandbox_core::{SandboxDriver, SandboxError, SandboxHandle, SandboxPolicy};
+pub mod linux;
+pub mod process;
+pub mod seatbelt;
 
-/// Placeholder native OS sandbox driver; fails closed until platform backend is implemented.
+pub use linux::{BubblewrapDriver, build_bwrap_args};
+pub use seatbelt::{SeatbeltDriver, build_seatbelt_profile, profile_for_policy};
+
+/// Platform-selected native OS driver.
 #[derive(Debug, Default)]
-pub struct NativeOsDriver;
+pub struct NativeOsDriver {
+    #[cfg(target_os = "macos")]
+    seatbelt: SeatbeltDriver,
+    #[cfg(target_os = "linux")]
+    bwrap: BubblewrapDriver,
+}
 
-#[async_trait]
-impl SandboxDriver for NativeOsDriver {
+impl NativeOsDriver {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[async_trait::async_trait]
+impl loom_sandbox_core::SandboxDriver for NativeOsDriver {
     fn name(&self) -> &'static str {
-        "native-os"
+        #[cfg(target_os = "macos")]
+        {
+            "seatbelt"
+        }
+        #[cfg(target_os = "linux")]
+        {
+            "bwrap"
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            "native-os-unsupported"
+        }
+    }
+
+    async fn probe(&self) -> Result<(), loom_sandbox_core::SandboxError> {
+        #[cfg(target_os = "macos")]
+        {
+            self.seatbelt.probe().await
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.bwrap.probe().await
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            Err(loom_sandbox_core::SandboxError::Unavailable(
+                "native OS sandbox is not supported on this platform; use docker or opensandbox"
+                    .into(),
+            ))
+        }
     }
 
     async fn prepare_session(
         &self,
-        _session_id: &str,
-        _policy: &SandboxPolicy,
-    ) -> Result<SandboxHandle, SandboxError> {
-        Err(SandboxError::Unavailable(
-            "native OS sandbox driver not yet implemented".to_string(),
-        ))
+        session_id: &str,
+        policy: &loom_sandbox_core::SandboxPolicy,
+    ) -> Result<loom_sandbox_core::SandboxHandle, loom_sandbox_core::SandboxError> {
+        #[cfg(target_os = "macos")]
+        {
+            self.seatbelt.prepare_session(session_id, policy).await
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.bwrap.prepare_session(session_id, policy).await
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = (session_id, policy);
+            Err(loom_sandbox_core::SandboxError::Unavailable(
+                "native OS sandbox is not supported on this platform; use docker or opensandbox"
+                    .into(),
+            ))
+        }
     }
 
-    async fn destroy(&self, _handle: &SandboxHandle) -> Result<(), SandboxError> {
-        Ok(())
+    async fn exec(
+        &self,
+        handle: &loom_sandbox_core::SandboxHandle,
+        spec: loom_sandbox_core::ExecSpec,
+        cancel: loom_core::CancellationToken,
+        on_output: &mut (dyn FnMut(loom_sandbox_core::ExecEvent) + Send),
+    ) -> Result<loom_sandbox_core::ExecOutcome, loom_sandbox_core::SandboxError> {
+        #[cfg(target_os = "macos")]
+        {
+            self.seatbelt.exec(handle, spec, cancel, on_output).await
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.bwrap.exec(handle, spec, cancel, on_output).await
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = (handle, spec, cancel, on_output);
+            Err(loom_sandbox_core::SandboxError::Unavailable(
+                "native OS sandbox is not supported on this platform".into(),
+            ))
+        }
+    }
+
+    async fn destroy(
+        &self,
+        handle: &loom_sandbox_core::SandboxHandle,
+    ) -> Result<(), loom_sandbox_core::SandboxError> {
+        #[cfg(target_os = "macos")]
+        {
+            self.seatbelt.destroy(handle).await
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.bwrap.destroy(handle).await
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = handle;
+            Ok(())
+        }
     }
 }

@@ -1,44 +1,51 @@
-//! `loom-harness` integration adapters: `ShellBackend`, `FsBackend`, `SearchBackend`,
-//! `TaskBackend`, `SandboxPermissionOverlay`, `/sandbox` command, and TUI status descriptors.
+//! `loom-harness` integration adapters: sandboxed FS/search/shell backends,
+//! permission overlay, approval recorder guard, `/sandbox` command, and TUI
+//! status descriptors.
 
-use std::sync::Arc;
+pub mod approval;
+pub mod command;
+pub mod network_bridge;
+pub mod path_policy;
+pub mod permission;
+pub mod sandbox_fs;
+pub mod sandbox_search;
+pub mod sandbox_shell;
+pub mod session;
+pub mod stats;
+pub mod ui;
 
-use async_trait::async_trait;
-use loom_core::CancellationToken;
-use loom_sandbox_core::{SandboxDriver, SandboxPolicy};
-use loom_tools::shell::{ShellBackend, ShellExecOutput, ShellExecRequest, ShellOutputSink};
+pub use approval::{SandboxApprovalRecorder, requires_single_approval};
+pub use command::{SandboxControl, sandbox_command_spec};
+pub use network_bridge::UserInputNetworkBroker;
+pub use path_policy::{SandboxPathPolicy, canonicalize_with_missing};
+pub use permission::{
+    ESCALATION_ARG, SandboxPermissionOverlay, UNSANDBOXED_REASON_PREFIX, is_escalation_request,
+};
+pub use sandbox_fs::SandboxFsBackend;
+pub use sandbox_search::SandboxSearchBackend;
+pub use sandbox_shell::{SandboxShellBackend, default_policy};
+pub use session::SandboxSession;
+pub use stats::SandboxStats;
+pub use ui::{sandbox_footer_descriptor, sandbox_status_text, sandbox_ui_descriptors_provider};
 
-/// `loom_tools::ShellBackend` adapter backed by a [`SandboxDriver`].
-pub struct SandboxShellBackend {
-    driver: Arc<dyn SandboxDriver>,
+use loom_sandbox_core::SandboxPolicy;
+
+/// Build a complete set of sandboxed base-tool backends for one session.
+pub fn sandbox_base_tools_config(
     policy: SandboxPolicy,
-}
-
-impl SandboxShellBackend {
-    pub fn new(driver: Arc<dyn SandboxDriver>, policy: SandboxPolicy) -> Self {
-        Self { driver, policy }
-    }
-
-    pub fn driver_name(&self) -> &'static str {
-        self.driver.name()
-    }
-
-    pub fn policy(&self) -> &SandboxPolicy {
-        &self.policy
-    }
-}
-
-#[async_trait]
-impl ShellBackend for SandboxShellBackend {
-    async fn exec(
-        &self,
-        _request: ShellExecRequest,
-        _cancel: CancellationToken,
-        _on_output: ShellOutputSink<'_>,
-    ) -> Result<ShellExecOutput, String> {
-        Err(format!(
-            "sandbox shell backend ({}) is fail-closed until driver execution is implemented",
-            self.driver.name()
+    stats: std::sync::Arc<SandboxStats>,
+    audit: std::sync::Arc<loom_sandbox_core::AuditLog>,
+) -> loom_tools::BaseToolsConfig {
+    loom_tools::BaseToolsConfig::new()
+        .with_workspace_confinement(true)
+        .with_file_backend(std::sync::Arc::new(
+            SandboxFsBackend::new(policy.clone())
+                .with_stats(std::sync::Arc::clone(&stats))
+                .with_audit(std::sync::Arc::clone(&audit)),
         ))
-    }
+        .with_search_backend(std::sync::Arc::new(
+            SandboxSearchBackend::new(policy)
+                .with_stats(stats)
+                .with_audit(audit),
+        ))
 }

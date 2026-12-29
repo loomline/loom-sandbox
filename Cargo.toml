@@ -8,17 +8,29 @@ edition = "2024"
 
 [workspace.dependencies]
 async-trait = "0.1"
+ignore = "0.4"
+libc = "0.2"
+regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "process"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "process", "io-util", "net", "fs"] }
 tracing = "0.1"
+toml = "0.8"
+rcgen = { version = "0.13", features = ["pem"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-native-certs = "0.8"
+rustls-pemfile = "2"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 
 loom-core = { path = "../loom-harness/crates/loom-core" }
 loom-tools = { path = "../loom-harness/crates/loom-tools" }
 loom-tasks = { path = "../loom-harness/crates/loom-tasks" }
 loom-runtime = { path = "../loom-harness/crates/loom-runtime" }
 loom-ui-contract = { path = "../loom-harness/crates/loom-ui-contract" }
+loom-protocol = { path = "../loom-harness/crates/loom-protocol" }
+loom-app-server = { path = "../loom-harness/crates/loom-app-server" }
 
 loom-sandbox-core = { path = "crates/loom-sandbox-core" }
 loom-sandbox-proxy = { path = "crates/loom-sandbox-proxy" }
