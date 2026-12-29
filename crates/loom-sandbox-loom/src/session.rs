@@ -9,6 +9,7 @@ use loom_tools::BaseToolsConfig;
 use loom_ui_contract::UiDescriptor;
 
 use crate::command::{SandboxControl, sandbox_command_spec};
+use crate::path_policy::SharedPolicy;
 use crate::sandbox_fs::SandboxFsBackend;
 use crate::sandbox_search::SandboxSearchBackend;
 use crate::sandbox_shell::SandboxShellBackend;
@@ -19,7 +20,7 @@ use crate::ui::sandbox_footer_descriptor;
 pub struct SandboxSession {
     session_id: String,
     driver: Arc<dyn SandboxDriver>,
-    policy: SandboxPolicy,
+    policy: SharedPolicy,
     handle: SandboxHandle,
     audit: Arc<AuditLog>,
     stats: Arc<SandboxStats>,
@@ -39,27 +40,28 @@ impl SandboxSession {
         let session_id = session_id.into();
         let audit = Arc::new(AuditLog::new(state_dir, &session_id));
         let stats = Arc::new(SandboxStats::new());
+        let shared = SharedPolicy::new(policy);
         let shell = Arc::new(
-            SandboxShellBackend::with_session_id(
+            SandboxShellBackend::with_shared_policy(
                 Arc::clone(&driver),
-                policy.clone(),
+                shared.clone(),
                 session_id.clone(),
             )
             .with_audit(Arc::clone(&audit))
             .with_stats(Arc::clone(&stats)),
         );
         let handle = shell.prepare().await?;
-        let control = Arc::new(SandboxControl::new(
+        let control = Arc::new(SandboxControl::with_shared_policy(
             Arc::clone(&driver),
             Some(handle.clone()),
-            policy.clone(),
+            shared.clone(),
             Arc::clone(&stats),
             Arc::clone(&audit),
         ));
         Ok(Self {
             session_id,
             driver,
-            policy,
+            policy: shared,
             handle,
             audit,
             stats,
@@ -80,8 +82,12 @@ impl SandboxSession {
         &self.handle
     }
 
-    pub fn policy(&self) -> &SandboxPolicy {
-        &self.policy
+    pub fn policy(&self) -> SandboxPolicy {
+        self.policy.snapshot()
+    }
+
+    pub fn shared_policy(&self) -> SharedPolicy {
+        self.policy.clone()
     }
 
     pub fn audit(&self) -> &Arc<AuditLog> {
@@ -106,12 +112,12 @@ impl SandboxSession {
         BaseToolsConfig::new()
             .with_workspace_confinement(true)
             .with_file_backend(Arc::new(
-                SandboxFsBackend::new(self.policy.clone())
+                SandboxFsBackend::with_shared_policy(self.policy.clone())
                     .with_stats(Arc::clone(&self.stats))
                     .with_audit(Arc::clone(&self.audit)),
             ))
             .with_search_backend(Arc::new(
-                SandboxSearchBackend::new(self.policy.clone())
+                SandboxSearchBackend::with_shared_policy(self.policy.clone())
                     .with_stats(Arc::clone(&self.stats))
                     .with_audit(Arc::clone(&self.audit)),
             ))
@@ -119,7 +125,16 @@ impl SandboxSession {
     }
 
     pub fn footer_descriptor(&self) -> UiDescriptor {
-        sandbox_footer_descriptor(self.driver.name(), &self.policy, &self.stats)
+        sandbox_footer_descriptor(self.driver.name(), &self.control.policy(), &self.stats)
+    }
+
+    /// Background-task backend routing commands through this session's
+    /// sandboxed shell backend.
+    pub fn task_backend(&self) -> Arc<dyn loom_tasks::TaskBackend> {
+        Arc::new(crate::task::SandboxTaskBackend::new(
+            Arc::clone(&self.shell) as Arc<dyn loom_tools::ShellBackend>,
+            self.policy.snapshot().workspace_root,
+        ))
     }
 
     pub fn ui_descriptors_provider(&self) -> loom_runtime::HostUiDescriptorsProvider {

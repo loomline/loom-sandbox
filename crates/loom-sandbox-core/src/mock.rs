@@ -322,10 +322,7 @@ impl SandboxDriver for MockDriver {
                         path.as_deref(),
                     );
                     for file in session.files.keys() {
-                        let denied = session.policy.is_read_denied(file);
-                        if denied
-                            || !file.starts_with(&base) && base != session.policy.workspace_root
-                        {
+                        if session.policy.is_read_denied(file) || !file.starts_with(&base) {
                             continue;
                         }
                         let relative = file

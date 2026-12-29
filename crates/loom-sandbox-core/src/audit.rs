@@ -65,6 +65,26 @@ impl AuditRecord {
     }
 }
 
+/// Sanitize a session id into a single safe path component so an adversarial
+/// or accidental id can never escape `<state_dir>/sandbox/`.
+fn safe_session_component(session_id: &str) -> String {
+    let mut out = String::with_capacity(session_id.len());
+    for ch in session_id.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() || out == "." || out == ".." {
+        return format!("session_{out}");
+    }
+    if out.starts_with('.') {
+        out.insert(0, '_');
+    }
+    out
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -84,10 +104,11 @@ impl AuditLog {
     /// Create a log for `session_id` under `<state_dir>/sandbox/<session_id>/audit.jsonl`.
     pub fn new(state_dir: impl AsRef<Path>, session_id: impl Into<String>) -> Self {
         let session_id = session_id.into();
+        let safe_session = safe_session_component(&session_id);
         let path = state_dir
             .as_ref()
             .join("sandbox")
-            .join(&session_id)
+            .join(safe_session)
             .join("audit.jsonl");
         Self {
             session_id,
@@ -201,5 +222,23 @@ mod tests {
         );
         assert_eq!(log.path(), tmp.join("sandbox/sess-1/audit.jsonl"));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn session_id_cannot_escape_state_dir() {
+        let tmp = std::env::temp_dir().join(format!(
+            "loom-sandbox-audit-escape-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        for bad in ["../escape", "..", "/absolute", "a/b"] {
+            let log = AuditLog::new(&tmp, bad);
+            assert!(
+                log.path().starts_with(tmp.join("sandbox")),
+                "{bad}: {}",
+                log.path().display()
+            );
+            assert_eq!(log.read_all().unwrap().len(), 0);
+        }
     }
 }

@@ -87,22 +87,36 @@ impl CredentialStore {
     /// Replace placeholders with real values in `text`, only for bindings whose
     /// allowlist matches `host`.
     pub fn inject(&self, host: &str, text: &str) -> String {
-        let mut out = text.to_string();
+        String::from_utf8_lossy(&self.inject_bytes(host, text.as_bytes())).into_owned()
+    }
+
+    /// Byte-preserving placeholder substitution for HTTP bodies that may be binary.
+    pub fn inject_bytes(&self, host: &str, bytes: &[u8]) -> Vec<u8> {
+        let mut out = bytes.to_vec();
         for credential in &self.credentials {
             if !host_allowed(host, &credential.allowed_hosts) {
                 continue;
             }
-            out = out.replace(&credential.placeholder, &credential.real_value);
+            out = replace_all_bytes(
+                &out,
+                credential.placeholder.as_bytes(),
+                credential.real_value.as_bytes(),
+            );
         }
         out
     }
 
     /// Redact any real credential values from a response destined for the sandbox.
     pub fn redact(&self, text: &str) -> String {
-        let mut out = text.to_string();
+        String::from_utf8_lossy(&self.redact_bytes(text.as_bytes())).into_owned()
+    }
+
+    /// Byte-preserving redaction for responses that may contain binary payloads.
+    pub fn redact_bytes(&self, bytes: &[u8]) -> Vec<u8> {
+        let mut out = bytes.to_vec();
         for credential in &self.credentials {
             if !credential.real_value.is_empty() {
-                out = out.replace(&credential.real_value, "[REDACTED]");
+                out = replace_all_bytes(&out, credential.real_value.as_bytes(), b"[REDACTED]");
             }
         }
         out
@@ -116,6 +130,24 @@ impl CredentialStore {
             .map(|credential| (credential.env_var.clone(), credential.placeholder.clone()))
             .collect()
     }
+}
+
+fn replace_all_bytes(input: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
+    if needle.is_empty() {
+        return input.to_vec();
+    }
+    let mut out = Vec::with_capacity(input.len());
+    let mut index = 0;
+    while index < input.len() {
+        if input[index..].starts_with(needle) {
+            out.extend_from_slice(replacement);
+            index += needle.len();
+        } else {
+            out.push(input[index]);
+            index += 1;
+        }
+    }
+    out
 }
 
 /// Match `host` against an allowlist supporting exact names and `*.domain` wildcards.

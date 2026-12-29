@@ -8,10 +8,12 @@ use async_trait::async_trait;
 use loom_core::CancellationToken;
 use loom_sandbox_core::{
     ExecEvent, ExecOutcome, ExecSpec, NetworkPolicy, SandboxDriver, SandboxError, SandboxHandle,
-    SandboxMode, SandboxPolicy, WorkspaceMountMode,
+    SandboxMode, SandboxPolicy, WorkspaceMountMode, effective_timeout, prefix_contains,
 };
 
-use crate::process::{SpawnedCommand, canonicalize_with_missing, run_command};
+use crate::process::{
+    SpawnedCommand, canonicalize_preserving_final, canonicalize_with_missing, run_command,
+};
 
 struct BwrapSession {
     policy: SandboxPolicy,
@@ -118,15 +120,25 @@ impl SandboxDriver for BubblewrapDriver {
         }
         let mut canonical_policy = policy.clone();
         canonical_policy.workspace_root = workspace_root.clone();
+        canonical_policy.extra_read_paths = policy
+            .extra_read_paths
+            .iter()
+            .map(|p| canonicalize_with_missing(p))
+            .collect();
+        canonical_policy.extra_write_paths = policy
+            .extra_write_paths
+            .iter()
+            .map(|p| canonicalize_with_missing(p))
+            .collect();
         canonical_policy.deny_read_paths = policy
             .deny_read_paths
             .iter()
-            .map(|p| canonicalize_with_missing(p))
+            .map(|p| canonicalize_preserving_final(p))
             .collect();
         canonical_policy.deny_write_paths = policy
             .deny_write_paths
             .iter()
-            .map(|p| canonicalize_with_missing(p))
+            .map(|p| canonicalize_preserving_final(p))
             .collect();
         let mut guard = self
             .sessions
@@ -153,16 +165,29 @@ impl SandboxDriver for BubblewrapDriver {
         cancel: CancellationToken,
         on_output: &mut (dyn FnMut(ExecEvent) + Send),
     ) -> Result<ExecOutcome, SandboxError> {
-        let bwrap = bwrap_path()
-            .ok_or_else(|| SandboxError::Unavailable("bwrap binary not found".into()))?;
         let (policy, workdir, env, tracked_pids) = self.session(handle, |session| {
             let workdir = if spec.workdir.as_os_str().is_empty() {
                 session.workdir.clone()
             } else {
                 canonicalize_with_missing(&spec.workdir)
             };
+            if !workdir.is_dir() {
+                return Err(SandboxError::execution(format!(
+                    "workdir {} does not exist",
+                    workdir.display()
+                )));
+            }
             let host_env: BTreeMap<String, String> = std::env::vars().collect();
-            let env = session.policy.env.filter_env(&host_env, &spec.env);
+            let mut env = session.policy.env.filter_env(&host_env, &spec.env);
+            if !env.contains_key("PATH") {
+                env.insert(
+                    "PATH".into(),
+                    "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin".into(),
+                );
+            }
+            if let Ok(term) = std::env::var("TERM") {
+                env.entry("TERM".into()).or_insert(term);
+            }
             Ok((
                 session.policy.clone(),
                 workdir,
@@ -170,16 +195,33 @@ impl SandboxDriver for BubblewrapDriver {
                 Arc::clone(&session.tracked_pids),
             ))
         })?;
-        let args = build_bwrap_args(&policy);
-        let timeout = spec.timeout.or(policy.limits.default_timeout);
-        let mut full_args = args;
-        full_args.extend(["/bin/bash".to_string(), "-c".to_string(), spec.command]);
-        let command = SpawnedCommand {
-            program: bwrap.to_string_lossy().into_owned(),
-            args: full_args,
-            workdir,
-            env,
-            timeout,
+        let timeout = effective_timeout(&policy.limits, spec.timeout);
+        let command = if policy.mode == SandboxMode::DangerFullAccess {
+            SpawnedCommand {
+                program: "/bin/bash".into(),
+                args: vec!["-c".into(), spec.command],
+                workdir,
+                env,
+                timeout,
+                max_output_bytes: policy.limits.max_output_bytes,
+                max_memory_bytes: policy.limits.max_memory_bytes,
+                max_pids: policy.limits.max_pids,
+            }
+        } else {
+            let bwrap = bwrap_path()
+                .ok_or_else(|| SandboxError::Unavailable("bwrap binary not found".into()))?;
+            let mut full_args = build_bwrap_args(&policy);
+            full_args.extend(["/bin/bash".to_string(), "-c".to_string(), spec.command]);
+            SpawnedCommand {
+                program: bwrap.to_string_lossy().into_owned(),
+                args: full_args,
+                workdir,
+                env,
+                timeout,
+                max_output_bytes: policy.limits.max_output_bytes,
+                max_memory_bytes: policy.limits.max_memory_bytes,
+                max_pids: policy.limits.max_pids,
+            }
         };
         run_command(command, cancel, tracked_pids, on_output).await
     }
@@ -221,16 +263,21 @@ pub fn build_bwrap_args(policy: &SandboxPolicy) -> Vec<String> {
         "/dev".into(),
     ];
     if policy.mode == SandboxMode::DangerFullAccess {
+        args.push("--bind".into());
+        args.push("/".into());
+        args.push("/".into());
         return args;
     }
-    if policy.network.denies_all() {
+    if !policy.network.allows_all() {
         args.push("--unshare-net".into());
     }
+    let mut mounted_roots: Vec<PathBuf> = vec![policy.workspace_root.clone()];
     for dir in ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc"] {
         if Path::new(dir).exists() {
             args.push("--ro-bind".into());
             args.push(dir.into());
             args.push(dir.into());
+            mounted_roots.push(PathBuf::from(dir));
         }
     }
     let workspace = policy.workspace_root.to_string_lossy().into_owned();
@@ -242,35 +289,204 @@ pub fn build_bwrap_args(policy: &SandboxPolicy) -> Vec<String> {
     args.push(workspace.clone());
     args.push(workspace.clone());
 
-    // Mask denied read paths with empty tmpfs.
-    for path in &policy.deny_read_paths {
-        let raw = path.to_string_lossy();
-        let Some(prefix) = raw.strip_suffix('*') else {
-            if path.exists() {
-                args.push("--tmpfs".into());
-                args.push(raw.into_owned());
-            }
-            continue;
-        };
-        if let Some(parent) = Path::new(prefix).parent()
-            && parent.exists()
-            && prefix.ends_with(".env")
-        {
-            // Mask `.env*` siblings by tmpfs on the parent? Safer: skip individual files
-            // because bwrap cannot glob; files are write-protected by ro-bind below.
-        }
-    }
-    // Deny writes by overlay read-only bind mounts on top of the writable workspace.
-    for path in &policy.deny_write_paths {
-        let raw = path.to_string_lossy();
-        if raw.ends_with('*') {
-            continue;
-        }
+    for path in &policy.extra_read_paths {
         if path.exists() {
             args.push("--ro-bind".into());
+            args.push(path.to_string_lossy().into_owned());
+            args.push(path.to_string_lossy().into_owned());
+            mounted_roots.push(path.clone());
+        }
+    }
+    for path in &policy.extra_write_paths {
+        if path.exists() {
+            args.push(if policy.mode == SandboxMode::WorkspaceWrite {
+                "--bind".into()
+            } else {
+                "--ro-bind".into()
+            });
+            args.push(path.to_string_lossy().into_owned());
+            args.push(path.to_string_lossy().into_owned());
+            mounted_roots.push(path.clone());
+        }
+    }
+
+    let mounted = |path: &Path| mounted_roots.iter().any(|root| prefix_contains(root, path));
+
+    // Mask denied read paths with an empty tmpfs (directories) or /dev/null (files).
+    for entry in &policy.deny_read_paths {
+        let raw = entry.to_string_lossy();
+        if let Some(prefix) = raw.strip_suffix('*') {
+            for path in matching_siblings(Path::new(prefix)) {
+                if mounted(&path) {
+                    push_read_mask(&mut args, &path);
+                }
+            }
+            continue;
+        }
+        if mounted(entry) && entry.exists() {
+            push_read_mask(&mut args, entry);
+        }
+    }
+
+    // Deny writes by read-only bind mounts on top of the writable workspace.
+    for entry in &policy.deny_write_paths {
+        let raw = entry.to_string_lossy();
+        if let Some(prefix) = raw.strip_suffix('*') {
+            for path in matching_siblings(Path::new(prefix)) {
+                if mounted(&path) && path.exists() {
+                    args.push("--ro-bind".into());
+                    args.push(path.to_string_lossy().into_owned());
+                    args.push(path.to_string_lossy().into_owned());
+                }
+            }
+            continue;
+        }
+        if !mounted(entry) {
+            continue;
+        }
+        if entry.exists() {
+            args.push("--ro-bind".into());
             args.push(raw.clone().into_owned());
+            args.push(raw.into_owned());
+        } else if entry
+            .parent()
+            .is_some_and(|parent| mounted(parent) && parent.exists())
+        {
+            // Bind /dev/null at the missing path so the sandboxed process cannot
+            // create it (for example `.git`, `.loom`).
+            args.push("--ro-bind".into());
+            args.push("/dev/null".into());
             args.push(raw.into_owned());
         }
     }
     args
+}
+
+fn push_read_mask(args: &mut Vec<String>, path: &Path) {
+    let is_dir = std::fs::symlink_metadata(path)
+        .map(|meta| meta.is_dir())
+        .unwrap_or(false);
+    if is_dir {
+        args.push("--tmpfs".into());
+        args.push(path.to_string_lossy().into_owned());
+    } else {
+        args.push("--ro-bind".into());
+        args.push("/dev/null".into());
+        args.push(path.to_string_lossy().into_owned());
+    }
+}
+
+fn matching_siblings(prefix: &Path) -> Vec<PathBuf> {
+    let (Some(parent), Some(name_prefix)) = (
+        prefix.parent(),
+        prefix.file_name().and_then(|name| name.to_str()),
+    ) else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let mut matches: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(name_prefix))
+        .map(|entry| entry.path())
+        .collect();
+    matches.sort();
+    matches
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn masks_sensitive_files_and_directories_without_following_mounts() {
+        let ws = tempfile::tempdir().unwrap();
+        let file = ws.path().join("secret.txt");
+        fs::write(&file, b"secret").unwrap();
+
+        let policy = SandboxPolicy::workspace_default(ws.path()).with_deny_read_path(file.clone());
+        let args = build_bwrap_args(&policy);
+        let joined = args.join(" ");
+        assert!(
+            joined.contains(&format!("--ro-bind /dev/null {}", file.display())),
+            "{joined}"
+        );
+        assert!(
+            !joined.contains(&format!("--tmpfs {}", file.display())),
+            "a file must not be masked with tmpfs: {joined}"
+        );
+
+        let dir = ws.path().join("real-dir");
+        fs::create_dir(&dir).unwrap();
+        let policy = SandboxPolicy::workspace_default(ws.path()).with_deny_read_path(dir.clone());
+        let args = build_bwrap_args(&policy);
+        assert!(
+            args.join(" ")
+                .contains(&format!("--tmpfs {}", dir.display())),
+            "{args:?}"
+        );
+    }
+
+    #[test]
+    fn masks_git_loom_and_env_writes() {
+        let ws = tempfile::tempdir().unwrap();
+        fs::create_dir_all(ws.path().join(".git/hooks")).unwrap();
+        fs::write(ws.path().join(".env.local"), b"TOKEN=x").unwrap();
+
+        let policy = SandboxPolicy::workspace_default(ws.path());
+        let args = build_bwrap_args(&policy);
+        let joined = args.join(" ");
+        assert!(
+            joined.contains(&format!(
+                "--ro-bind {} {}",
+                ws.path().join(".git").display(),
+                ws.path().join(".git").display()
+            )),
+            "{joined}"
+        );
+        assert!(
+            joined.contains(&format!(
+                "--ro-bind /dev/null {}",
+                ws.path().join(".loom").display()
+            )),
+            "missing .loom must be non-creatable: {joined}"
+        );
+        assert!(
+            joined.contains(&format!(
+                "--ro-bind {} {}",
+                ws.path().join(".env.local").display(),
+                ws.path().join(".env.local").display()
+            )),
+            "{joined}"
+        );
+    }
+
+    #[test]
+    fn deny_and_allowlist_network_always_unshare_net() {
+        let ws = tempfile::tempdir().unwrap();
+        for network in [
+            NetworkPolicy::Deny,
+            NetworkPolicy::Allowlist {
+                domains: vec!["example.com".into()],
+                dynamic_approval: false,
+            },
+        ] {
+            let policy = SandboxPolicy::workspace_default(ws.path()).with_network(network);
+            let args = build_bwrap_args(&policy);
+            assert!(args.iter().any(|a| a == "--unshare-net"), "{args:?}");
+        }
+        let policy = SandboxPolicy::workspace_default(ws.path()).with_network(NetworkPolicy::Allow);
+        let args = build_bwrap_args(&policy);
+        assert!(!args.iter().any(|a| a == "--unshare-net"), "{args:?}");
+    }
+
+    #[test]
+    fn danger_mode_binds_host_root() {
+        let policy = SandboxPolicy::danger_full_access("/tmp/ws");
+        let args = build_bwrap_args(&policy);
+        let joined = args.join(" ");
+        assert!(joined.contains("--bind / /"), "{joined}");
+    }
 }

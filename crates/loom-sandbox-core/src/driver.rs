@@ -274,6 +274,17 @@ pub trait SandboxDriver: Send + Sync {
         )))
     }
 
+    /// Update the dynamic/session network allowlist enforced by the driver's
+    /// proxy. Drivers without a mutable proxy accept the call as a no-op
+    /// because their policy remains fail-closed.
+    async fn set_network_allowlist(
+        &self,
+        _handle: &SandboxHandle,
+        _domains: &[String],
+    ) -> Result<(), SandboxError> {
+        Ok(())
+    }
+
     /// Destroy per-session resources. Safe to call multiple times.
     async fn destroy(&self, handle: &SandboxHandle) -> Result<(), SandboxError>;
 }

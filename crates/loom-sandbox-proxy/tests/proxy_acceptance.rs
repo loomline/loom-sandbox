@@ -515,3 +515,105 @@ async fn https_mitm_injects_credential_and_redacts_response() {
     let env: BTreeMap<String, String> = store.sandbox_env().into_iter().collect();
     assert_eq!(env.get("API_KEY").map(String::as_str), Some("p"));
 }
+
+#[tokio::test]
+async fn binary_bodies_survive_credential_injection_and_redaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let upstream_port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let seen_clone = Arc::clone(&seen);
+    tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                match stream.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&buf[..pos + 4]).into_owned();
+                            let len = head
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            while buf.len() < pos + 4 + len {
+                                match stream.read(&mut chunk).await {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            *seen_clone.lock().unwrap() = buf;
+            let body = b"\xff\x00BIN real-secret-value \xfe";
+            let mut response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            response.extend_from_slice(body);
+            let _ = stream.write_all(&response).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+
+    let store = CredentialStore::from_active(vec![ActiveCredential {
+        env_var: "API_KEY".into(),
+        placeholder: "loom_ph_token".into(),
+        real_value: "real-secret-value".into(),
+        allowed_hosts: vec!["127.0.0.1".into()],
+    }]);
+    let audit = Arc::new(AuditLog::new(dir.path(), "binary"));
+    let policy = SandboxPolicy::workspace_default(std::env::temp_dir()).with_network(
+        NetworkPolicy::Allowlist {
+            domains: vec!["127.0.0.1".into()],
+            dynamic_approval: false,
+        },
+    );
+    let proxy = start(ProxyConfig::from_policy(
+        "binary",
+        &policy,
+        audit,
+        store,
+        dir.path().join("binary"),
+    ))
+    .await;
+
+    let target = format!("127.0.0.1:{upstream_port}");
+    let request_body = b"\xff\x00token=loom_ph_token\xfe";
+    let head = format!(
+        "POST http://{target}/v1 HTTP/1.1\r\nHost: {target}\r\nAuthorization: Bearer loom_ph_token\r\nContent-Length: {}\r\n\r\n",
+        request_body.len()
+    );
+    let mut stream = TcpStream::connect(("127.0.0.1", proxy.port()))
+        .await
+        .unwrap();
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(request_body).await.unwrap();
+    let mut response = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response)).await;
+    let body_start = response
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|p| p + 4)
+        .unwrap();
+    let body = &response[body_start..];
+    assert!(body.starts_with(b"\xff\x00BIN "), "{body:?}");
+    assert!(body.ends_with(b" \xfe"), "{body:?}");
+    assert!(!body.windows(17).any(|w| w == b"real-secret-value"));
+    let upstream = seen.lock().unwrap().clone();
+    assert!(upstream.windows(17).any(|w| w == b"real-secret-value"));
+    assert!(upstream.windows(4).any(|w| w == b"\xff\x00to"));
+    assert!(upstream.ends_with(b"\xfe"));
+    proxy.shutdown();
+}

@@ -17,6 +17,9 @@ pub(crate) struct SpawnedCommand {
     pub workdir: PathBuf,
     pub env: std::collections::BTreeMap<String, String>,
     pub timeout: Option<Duration>,
+    pub max_output_bytes: Option<u64>,
+    pub max_memory_bytes: Option<u64>,
+    pub max_pids: Option<u32>,
 }
 
 pub(crate) async fn run_command(
@@ -38,6 +41,37 @@ pub(crate) async fn run_command(
     cmd.kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
+    #[cfg(unix)]
+    {
+        let max_memory = spec.max_memory_bytes;
+        let max_pids = spec.max_pids;
+        if max_memory.is_some() || max_pids.is_some() {
+            // SAFETY: only async-signal-safe libc setrlimit calls run in the child.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if let Some(bytes) = max_memory {
+                        let limit = libc::rlimit {
+                            rlim_cur: bytes,
+                            rlim_max: bytes,
+                        };
+                        if libc::setrlimit(libc::RLIMIT_AS, &limit) != 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                    }
+                    if let Some(pids) = max_pids {
+                        let limit = libc::rlimit {
+                            rlim_cur: pids as libc::rlim_t,
+                            rlim_max: pids as libc::rlim_t,
+                        };
+                        if libc::setrlimit(libc::RLIMIT_NPROC, &limit) != 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                    }
+                    Ok(())
+                });
+            }
+        }
+    }
 
     let mut child = cmd.spawn().map_err(|err| {
         SandboxError::execution(format!("failed to spawn {}: {err}", spec.program))
@@ -80,6 +114,8 @@ pub(crate) async fn run_command(
     let mut cancel_signalled = false;
     let mut timed_out = false;
     let mut rx_closed = false;
+    let output_limit = spec.max_output_bytes.map(|limit| limit as usize);
+    let mut emitted_bytes = 0usize;
 
     loop {
         let deadline_future = async {
@@ -103,14 +139,15 @@ pub(crate) async fn run_command(
             msg = rx.recv(), if !rx_closed => {
                 match msg {
                     Some((is_err, bytes)) => {
-                        let text = String::from_utf8_lossy(&bytes).into_owned();
-                        if is_err {
-                            stderr_text.push_str(&text);
-                            on_output(ExecEvent::Stderr(text));
-                        } else {
-                            stdout_text.push_str(&text);
-                            on_output(ExecEvent::Stdout(text));
-                        }
+                        deliver_output(
+                            &mut stdout_text,
+                            &mut stderr_text,
+                            &mut emitted_bytes,
+                            output_limit,
+                            is_err,
+                            &bytes,
+                            on_output,
+                        );
                     }
                     None => rx_closed = true,
                 }
@@ -127,14 +164,15 @@ pub(crate) async fn run_command(
                 while let Ok(Some((is_err, bytes))) =
                     tokio::time::timeout_at(drain_deadline, rx.recv()).await
                 {
-                    let text = String::from_utf8_lossy(&bytes).into_owned();
-                    if is_err {
-                        stderr_text.push_str(&text);
-                        on_output(ExecEvent::Stderr(text));
-                    } else {
-                        stdout_text.push_str(&text);
-                        on_output(ExecEvent::Stdout(text));
-                    }
+                    deliver_output(
+                        &mut stdout_text,
+                        &mut stderr_text,
+                        &mut emitted_bytes,
+                        output_limit,
+                        is_err,
+                        &bytes,
+                        on_output,
+                    );
                 }
                 break;
             }
@@ -173,6 +211,33 @@ pub(crate) async fn run_command(
     outcome.stdout = stdout_text;
     outcome.stderr = stderr_text;
     Ok(outcome)
+}
+
+fn deliver_output(
+    stdout: &mut String,
+    stderr: &mut String,
+    emitted: &mut usize,
+    limit: Option<usize>,
+    is_err: bool,
+    bytes: &[u8],
+    on_output: &mut (dyn FnMut(ExecEvent) + Send),
+) {
+    let take = match limit {
+        Some(limit) => limit.saturating_sub(*emitted).min(bytes.len()),
+        None => bytes.len(),
+    };
+    if take == 0 {
+        return;
+    }
+    *emitted += take;
+    let text = String::from_utf8_lossy(&bytes[..take]).into_owned();
+    if is_err {
+        stderr.push_str(&text);
+        on_output(ExecEvent::Stderr(text));
+    } else {
+        stdout.push_str(&text);
+        on_output(ExecEvent::Stdout(text));
+    }
 }
 
 async fn pump<R: tokio::io::AsyncRead + Unpin>(
@@ -250,4 +315,61 @@ pub(crate) fn canonicalize_with_missing(path: &std::path::Path) -> PathBuf {
         resolved = PathBuf::from(raw);
     }
     loom_sandbox_core::normalize_lexical(&resolved)
+}
+
+/// Canonicalize the parent of `path` while preserving its final component
+/// (including symlinks and a trailing `*` wildcard).
+pub(crate) fn canonicalize_preserving_final(path: &std::path::Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let wildcard = raw.ends_with('*');
+    let base = if wildcard {
+        PathBuf::from(&raw[..raw.len() - 1])
+    } else {
+        path.to_path_buf()
+    };
+    let mut resolved = match (base.parent(), base.file_name()) {
+        (Some(parent), Some(name)) => {
+            let mut parent_resolved = canonicalize_with_missing(parent);
+            parent_resolved.push(name);
+            parent_resolved
+        }
+        _ => canonicalize_with_missing(&base),
+    };
+    if wildcard {
+        resolved = PathBuf::from(format!("{}*", resolved.to_string_lossy()));
+    }
+    loom_sandbox_core::normalize_lexical(&resolved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn max_output_bytes_caps_streamed_and_collected_output() {
+        let spec = SpawnedCommand {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "printf 'abcdefghij'".into()],
+            workdir: std::env::temp_dir(),
+            env: std::collections::BTreeMap::new(),
+            timeout: None,
+            max_output_bytes: Some(4),
+            max_memory_bytes: None,
+            max_pids: None,
+        };
+        let mut streamed = String::new();
+        let mut sink = |event: ExecEvent| match event {
+            ExecEvent::Stdout(text) | ExecEvent::Stderr(text) => streamed.push_str(&text),
+        };
+        let outcome = run_command(
+            spec,
+            loom_core::CancellationToken::new(),
+            Arc::new(Mutex::new(Vec::new())),
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.stdout, "abcd");
+        assert_eq!(streamed, "abcd");
+    }
 }

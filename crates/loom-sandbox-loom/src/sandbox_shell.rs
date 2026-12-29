@@ -9,27 +9,26 @@ use async_trait::async_trait;
 use loom_core::CancellationToken;
 use loom_sandbox_core::{
     AuditLog, AuditRecord, DenyKind, ExecEvent, ExecSpec, SandboxDriver, SandboxError,
-    SandboxHandle, SandboxPolicy,
+    SandboxHandle, SandboxPolicy, effective_timeout,
 };
 use loom_tools::shell::{
     ShellBackend, ShellExecOutput, ShellExecRequest, ShellOutputSink, ShellStream,
 };
 use tokio::sync::Mutex;
 
-use crate::path_policy::SandboxPathPolicy;
+use crate::path_policy::SharedPolicy;
 use crate::stats::SandboxStats;
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(0);
 
 struct SessionState {
     handle: Option<SandboxHandle>,
-    policy: SandboxPolicy,
 }
 
 /// `ShellBackend` executing every command inside a sandbox driver session.
 pub struct SandboxShellBackend {
     driver: Arc<dyn SandboxDriver>,
-    path_policy: SandboxPathPolicy,
+    policy_store: SharedPolicy,
     state: Mutex<SessionState>,
     session_id: String,
     audit: Option<Arc<AuditLog>>,
@@ -41,7 +40,10 @@ impl std::fmt::Debug for SandboxShellBackend {
         f.debug_struct("SandboxShellBackend")
             .field("driver", &self.driver.name())
             .field("session_id", &self.session_id)
-            .field("workspace_root", &self.path_policy.workspace_root())
+            .field(
+                "workspace_root",
+                &self.policy_store.snapshot().workspace_root,
+            )
             .finish()
     }
 }
@@ -61,18 +63,26 @@ impl SandboxShellBackend {
         policy: SandboxPolicy,
         session_id: impl Into<String>,
     ) -> Self {
-        let path_policy = SandboxPathPolicy::new(policy.clone());
+        Self::with_shared_policy(driver, SharedPolicy::new(policy), session_id)
+    }
+
+    pub fn with_shared_policy(
+        driver: Arc<dyn SandboxDriver>,
+        policy_store: SharedPolicy,
+        session_id: impl Into<String>,
+    ) -> Self {
         Self {
             driver,
-            path_policy,
-            state: Mutex::new(SessionState {
-                handle: None,
-                policy,
-            }),
+            policy_store,
+            state: Mutex::new(SessionState { handle: None }),
             session_id: session_id.into(),
             audit: None,
             stats: None,
         }
+    }
+
+    pub fn shared_policy(&self) -> SharedPolicy {
+        self.policy_store.clone()
     }
 
     pub fn with_audit(mut self, audit: Arc<AuditLog>) -> Self {
@@ -90,8 +100,8 @@ impl SandboxShellBackend {
         self.driver.name()
     }
 
-    pub fn policy(&self) -> &SandboxPolicy {
-        self.path_policy.policy()
+    pub fn policy(&self) -> SandboxPolicy {
+        self.policy_store.snapshot()
     }
 
     pub fn session_id(&self) -> &str {
@@ -104,9 +114,10 @@ impl SandboxShellBackend {
         if let Some(handle) = &state.handle {
             return Ok(handle.clone());
         }
+        let policy = self.policy_store.snapshot();
         let handle = self
             .driver
-            .prepare_session(&self.session_id, &state.policy)
+            .prepare_session(&self.session_id, &policy)
             .await?;
         state.handle = Some(handle.clone());
         Ok(handle)
@@ -142,8 +153,8 @@ impl SandboxShellBackend {
 
     fn filtered_env(&self) -> BTreeMap<String, String> {
         let host: BTreeMap<String, String> = std::env::vars().collect();
-        self.path_policy
-            .policy()
+        self.policy_store
+            .snapshot()
             .env
             .filter_env(&host, &BTreeMap::new())
     }
@@ -157,8 +168,9 @@ impl ShellBackend for SandboxShellBackend {
         cancel: CancellationToken,
         on_output: ShellOutputSink<'_>,
     ) -> Result<ShellExecOutput, String> {
-        // Validate workdir against the sandbox read/write scope before spawning.
-        let workdir = match self.path_policy.check_read(&request.workdir) {
+        // Validate workdir against the sandbox read scope before spawning.
+        let path_policy = self.policy_store.path_policy();
+        let workdir = match path_policy.check_read(&request.workdir) {
             Ok(prepared) => prepared,
             Err((kind, target, hint)) => {
                 let target_str = target.display().to_string();
@@ -167,20 +179,14 @@ impl ShellBackend for SandboxShellBackend {
             }
         };
         let handle = self.prepare().await.map_err(|err| err.to_string())?;
-        let policy = self.path_policy.policy();
-        let mut timeout = request.timeout.or(policy.limits.default_timeout);
-        if let Some(max) = policy.limits.max_timeout
-            && timeout.is_some_and(|t| t > max)
-        {
-            timeout = Some(max);
-        }
+        let policy = self.policy_store.snapshot();
+        let timeout = effective_timeout(&policy.limits, request.timeout);
         let spec = ExecSpec {
             command: request.command.clone(),
             workdir,
             env: self.filtered_env(),
             timeout,
         };
-        let mut forward_err: Option<String> = None;
         let mut sink = |event: ExecEvent| match event {
             ExecEvent::Stdout(text) => on_output(ShellStream::Stdout, &text),
             ExecEvent::Stderr(text) => on_output(ShellStream::Stderr, &text),
@@ -190,10 +196,14 @@ impl ShellBackend for SandboxShellBackend {
             .exec(&handle, spec, cancel, &mut sink)
             .await
             .map_err(|err| {
-                if let SandboxError::Denied { kind, .. } = &err {
-                    self.record_denial(*kind, "", "driver denied command");
+                if let SandboxError::Denied {
+                    kind,
+                    path_or_host,
+                    hint,
+                } = &err
+                {
+                    self.record_denial(*kind, path_or_host, hint);
                 }
-                let _ = &mut forward_err;
                 err.to_string()
             })?;
         if outcome.cancelled {

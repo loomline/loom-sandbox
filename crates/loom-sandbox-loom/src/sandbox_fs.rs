@@ -12,7 +12,7 @@ use loom_sandbox_core::{AuditLog, AuditRecord, DenyKind, SandboxError, SandboxPo
 
 use loom_tools::fs::{FsBackend, FsError, FsMetadata, FsWriteOptions};
 
-use crate::path_policy::SandboxPathPolicy;
+use crate::path_policy::{SandboxPathPolicy, SharedPolicy};
 use crate::stats::SandboxStats;
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
@@ -20,7 +20,7 @@ static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 /// Policy-enforcing filesystem backend executing inside the host tool process.
 #[derive(Clone)]
 pub struct SandboxFsBackend {
-    path_policy: SandboxPathPolicy,
+    path_policy: SharedPolicy,
     audit: Option<Arc<AuditLog>>,
     stats: Option<Arc<SandboxStats>>,
     session_id: String,
@@ -29,7 +29,10 @@ pub struct SandboxFsBackend {
 impl std::fmt::Debug for SandboxFsBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SandboxFsBackend")
-            .field("workspace_root", &self.path_policy.workspace_root())
+            .field(
+                "workspace_root",
+                &self.path_policy.snapshot().workspace_root,
+            )
             .finish()
     }
 }
@@ -37,11 +40,24 @@ impl std::fmt::Debug for SandboxFsBackend {
 impl SandboxFsBackend {
     pub fn new(policy: SandboxPolicy) -> Self {
         Self {
-            path_policy: SandboxPathPolicy::new(policy),
+            path_policy: SharedPolicy::new(policy),
             audit: None,
             stats: None,
             session_id: "default".to_string(),
         }
+    }
+
+    pub fn with_shared_policy(policy: SharedPolicy) -> Self {
+        Self {
+            path_policy: policy,
+            audit: None,
+            stats: None,
+            session_id: "default".to_string(),
+        }
+    }
+
+    pub fn shared_policy(&self) -> SharedPolicy {
+        self.path_policy.clone()
     }
 
     pub fn with_audit(mut self, audit: Arc<AuditLog>) -> Self {
@@ -55,12 +71,12 @@ impl SandboxFsBackend {
         self
     }
 
-    pub fn policy(&self) -> &SandboxPolicy {
-        self.path_policy.policy()
+    pub fn policy(&self) -> SandboxPolicy {
+        self.path_policy.snapshot()
     }
 
-    pub fn path_policy(&self) -> &SandboxPathPolicy {
-        &self.path_policy
+    pub fn path_policy(&self) -> SandboxPathPolicy {
+        self.path_policy.path_policy()
     }
 
     fn deny(&self, kind: DenyKind, target: &Path, hint: impl Into<String>) -> FsError {
@@ -151,7 +167,7 @@ fn map_open_error(
     symlink_hint: &str,
 ) -> FsError {
     let raw = err.raw_os_error().unwrap_or(0);
-    if raw == libc::ELOOP || raw == libc::ENOTDIR && is_symlink(path) {
+    if raw == libc::ELOOP || raw == libc::ENOTDIR {
         return backend.deny(kind, path, symlink_hint);
     }
     if raw == libc::ENOENT {
@@ -161,13 +177,6 @@ fn map_open_error(
         return FsError::permission(format!("permission denied: {}", path.display()));
     }
     FsError::tool_error(format!("{}: {err}", path.display()))
-}
-
-#[cfg(unix)]
-fn is_symlink(path: &Path) -> bool {
-    std::fs::symlink_metadata(path)
-        .map(|meta| meta.file_type().is_symlink())
-        .unwrap_or(false)
 }
 
 #[cfg(unix)]
@@ -213,10 +222,7 @@ fn read_file_nofollow(backend: &SandboxFsBackend, path: &Path) -> Result<Vec<u8>
                 let err = std::io::Error::last_os_error();
                 let raw = err.raw_os_error().unwrap_or(0);
                 if raw == libc::ELOOP {
-                    return Err(FsError::permission(format!(
-                        "[sandbox-denied:read] refusing to follow symlink {}",
-                        path.display()
-                    )));
+                    return Err(backend.deny(DenyKind::Read, path, "refusing to follow symlink"));
                 }
                 if raw == libc::ENOENT {
                     return Err(FsError::tool_error(format!(
@@ -495,7 +501,7 @@ impl FsBackend for SandboxFsBackend {
         if cancel.is_cancelled() {
             return Err(FsError::cancelled("metadata cancelled"));
         }
-        let prepared = match self.path_policy.check_read(path) {
+        let prepared = match self.path_policy.path_policy().check_read(path) {
             Ok(path) => path,
             Err((kind, target, hint)) => return Err(self.deny(kind, &target, hint)),
         };
@@ -525,7 +531,7 @@ impl FsBackend for SandboxFsBackend {
         if cancel.is_cancelled() {
             return Err(FsError::cancelled("read cancelled"));
         }
-        let prepared = match self.path_policy.check_read(path) {
+        let prepared = match self.path_policy.path_policy().check_read(path) {
             Ok(path) => path,
             Err((kind, target, hint)) => return Err(self.deny(kind, &target, hint)),
         };
@@ -565,7 +571,7 @@ impl FsBackend for SandboxFsBackend {
         if cancel.is_cancelled() {
             return Err(FsError::cancelled("write cancelled"));
         }
-        let prepared = match self.path_policy.check_write(path) {
+        let prepared = match self.path_policy.path_policy().check_write(path) {
             Ok(path) => path,
             Err((kind, target, hint)) => return Err(self.deny(kind, &target, hint)),
         };
@@ -612,7 +618,7 @@ impl FsBackend for SandboxFsBackend {
         if cancel.is_cancelled() {
             return Err(FsError::cancelled("write cancelled"));
         }
-        let prepared = match self.path_policy.check_write(path) {
+        let prepared = match self.path_policy.path_policy().check_write(path) {
             Ok(path) => path,
             Err((kind, target, hint)) => return Err(self.deny(kind, &target, hint)),
         };
@@ -638,7 +644,7 @@ impl FsBackend for SandboxFsBackend {
         if cancel.is_cancelled() {
             return Err(FsError::cancelled("read cancelled"));
         }
-        match self.path_policy.check_read(path) {
+        match self.path_policy.path_policy().check_read(path) {
             Ok(_) => Ok(()),
             Err((kind, target, hint)) => Err(self.deny(kind, &target, hint)),
         }

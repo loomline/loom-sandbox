@@ -179,6 +179,11 @@ pub fn default_deny_env_patterns() -> Vec<String> {
         "GITHUB_TOKEN".into(),
         "ANTHROPIC_API_KEY".into(),
         "OPENAI_API_KEY".into(),
+        "API_KEY".into(),
+        "TOKEN".into(),
+        "SECRET".into(),
+        "PASSWORD".into(),
+        "CREDENTIALS".into(),
         "SSH_AUTH_SOCK".into(),
     ]
 }
@@ -331,6 +336,9 @@ impl SandboxPolicy {
     /// Validate a read path against the policy, returning the deny kind and a
     /// human-readable hint when blocked.
     pub fn check_read(&self, path: &Path) -> Result<(), (DenyKind, String)> {
+        if self.mode == SandboxMode::DangerFullAccess {
+            return Ok(());
+        }
         if self.is_read_denied(path) {
             return Err((
                 DenyKind::Read,
@@ -348,6 +356,9 @@ impl SandboxPolicy {
 
     /// Validate a write path against the policy.
     pub fn check_write(&self, path: &Path) -> Result<(), (DenyKind, String)> {
+        if self.mode == SandboxMode::DangerFullAccess {
+            return Ok(());
+        }
         if !self.mode.allows_writes() {
             return Err((
                 DenyKind::Write,
@@ -462,33 +473,35 @@ pub fn path_matches_any(path: &Path, denied: &[PathBuf]) -> bool {
 
 /// Redact common secret-bearing key/value pairs from a string before audit persistence.
 pub fn redact_secrets(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut redact_next = false;
-    let mut chars = text.split_inclusive(|c: char| {
-        c.is_whitespace() || c == '=' || c == ':' || c == ',' || c == '&'
+    use std::sync::OnceLock;
+
+    static SECRET_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = SECRET_RE.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?i)\b([a-z0-9_-]*(?:api[_-]?key|token|secret|password|passwd|authorization|credentials?))\b(\s*["']?\s*[:=]\s*["']?)(?:(bearer|basic)\s+)?([^\s"',&}]+)"#,
+        )
+        .expect("secret redaction regex")
     });
-    for chunk in chars.by_ref() {
-        let trimmed = chunk.trim_end_matches([' ', ',', '\t']);
-        if redact_next {
-            let suffix = &chunk[trimmed.len()..];
-            out.push_str("[REDACTED]");
-            out.push_str(suffix);
-            redact_next = false;
-            continue;
-        }
-        let lower = trimmed.to_ascii_lowercase();
-        let marker = lower.contains("api_key")
-            || lower.contains("apikey")
-            || lower.contains("token")
-            || lower.contains("secret")
-            || lower.contains("password")
-            || lower.contains("authorization");
-        out.push_str(chunk);
-        if marker && (chunk.ends_with('=') || chunk.ends_with(':')) {
-            redact_next = true;
-        }
+    re.replace_all(text, |caps: &regex::Captures<'_>| {
+        let scheme = caps
+            .get(3)
+            .map(|m| format!("{} ", m.as_str()))
+            .unwrap_or_default();
+        format!("{}{}{}[REDACTED]", &caps[1], &caps[2], scheme)
+    })
+    .into_owned()
+}
+
+/// Resolve the effective timeout for an execution, applying the session's
+/// default and maximum ceilings.
+pub fn effective_timeout(limits: &ResourceLimits, requested: Option<Duration>) -> Option<Duration> {
+    let mut timeout = requested.or(limits.default_timeout);
+    if let (Some(current), Some(max)) = (timeout, limits.max_timeout)
+        && current > max
+    {
+        timeout = Some(max);
     }
-    out
+    timeout
 }
 
 #[cfg(test)]
@@ -549,5 +562,56 @@ mod tests {
         assert!(!redacted.contains("sk-secret"));
         assert!(!redacted.contains("abc\n"));
         assert!(redacted.contains("[REDACTED]"));
+
+        let bearer = redact_secrets("Authorization: Bearer sk-live-12345");
+        assert!(!bearer.contains("sk-live-12345"), "{bearer}");
+        assert!(bearer.contains("[REDACTED]"), "{bearer}");
+
+        let json = redact_secrets(r#"{"access_token":"tok-123"}"#);
+        assert!(!json.contains("tok-123"), "{json}");
+        assert!(json.contains("[REDACTED]"), "{json}");
+    }
+
+    #[test]
+    fn danger_full_access_bypasses_scope_and_deny_lists() {
+        let policy = SandboxPolicy::danger_full_access("/tmp/demo");
+        assert!(policy.check_read(Path::new("/etc/hostname")).is_ok());
+        assert!(policy.check_write(Path::new("/tmp/outside.txt")).is_ok());
+    }
+
+    #[test]
+    fn default_env_denies_plain_secret_names() {
+        let mut policy = EnvPolicy::default();
+        policy.allow_vars.push("*".into());
+        let env = BTreeMap::from([
+            ("API_KEY".to_string(), "secret".to_string()),
+            ("TOKEN".to_string(), "secret".to_string()),
+            ("PASSWORD".to_string(), "secret".to_string()),
+            ("PATH".to_string(), "/usr/bin".to_string()),
+        ]);
+        let filtered = policy.filter_env(&env, &BTreeMap::new());
+        assert!(!filtered.contains_key("API_KEY"));
+        assert!(!filtered.contains_key("TOKEN"));
+        assert!(!filtered.contains_key("PASSWORD"));
+        assert!(filtered.contains_key("PATH"));
+    }
+
+    #[test]
+    fn effective_timeout_applies_default_and_cap() {
+        let mut limits = ResourceLimits {
+            default_timeout: Some(Duration::from_secs(5)),
+            max_timeout: Some(Duration::from_secs(10)),
+            ..ResourceLimits::default()
+        };
+        assert_eq!(
+            effective_timeout(&limits, None),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            effective_timeout(&limits, Some(Duration::from_secs(30))),
+            Some(Duration::from_secs(10))
+        );
+        limits.default_timeout = None;
+        assert_eq!(effective_timeout(&limits, None), None);
     }
 }

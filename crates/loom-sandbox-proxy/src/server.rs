@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use loom_sandbox_core::{
-    AuditLog, AuditRecord, DenyKind, NetworkPolicy, SandboxError, SandboxPolicy,
+    AuditLog, AuditRecord, DenyKind, NetworkPolicy, OWNER_MARKER_FILE, SandboxError, SandboxPolicy,
+    mark_owned_dir,
 };
 use rustls::ClientConfig;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -260,6 +261,30 @@ impl ProxyHandle {
         }
     }
 
+    /// Replace the session-level approved domain set enforced by this proxy.
+    pub fn set_session_domains(&self, domains: &[String]) {
+        if let Ok(mut allowed) = self.state.session_allowed.lock() {
+            allowed.clear();
+            for domain in domains {
+                allowed.insert(normalize_host(domain));
+            }
+        }
+    }
+
+    /// Add one host to the session allowlist.
+    pub fn allow_session_domain(&self, host: &str) {
+        if let Ok(mut allowed) = self.state.session_allowed.lock() {
+            allowed.insert(normalize_host(host));
+        }
+    }
+
+    /// Remove one host from the session allowlist.
+    pub fn revoke_session_domain(&self, host: &str) {
+        if let Ok(mut allowed) = self.state.session_allowed.lock() {
+            allowed.remove(&normalize_host(host));
+        }
+    }
+
     /// True when any credential binding applies to `host` (used by tests/diagnostics).
     pub fn has_credential_binding_for(&self, host: &str) -> bool {
         self.state.credentials.has_binding_for(host)
@@ -271,6 +296,14 @@ impl Drop for ProxyHandle {
         let _ = self.shutdown_tx.send(true);
         if let Some(task) = &self.task {
             task.abort();
+        }
+        if self
+            .ca_pem_path
+            .parent()
+            .is_some_and(|dir| dir.join(OWNER_MARKER_FILE).exists())
+            && let Some(dir) = self.ca_pem_path.parent()
+        {
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
 }
@@ -285,6 +318,7 @@ pub async fn start_proxy(config: ProxyConfig) -> Result<ProxyHandle, SandboxErro
     } else {
         config.state_dir.clone()
     };
+    mark_owned_dir(&ca_dir, std::process::id())?;
     let ca_pem_path = ca.write_pem(&ca_dir)?;
     let upstream_tls = upstream_client_config(config.extra_upstream_ca_pem.as_deref());
     let state = Arc::new(ProxyState {
@@ -425,9 +459,9 @@ async fn handle_http(mut client: TcpStream, state: Arc<ProxyState>) -> Result<()
         .map_err(|err| SandboxError::execution(format!("write upstream: {err}")))?;
     upstream.flush().await.ok();
     let response = read_to_end_timeout(&mut upstream).await;
-    let response = state.credentials.redact(&response);
+    let response = state.credentials.redact_bytes(&response);
     client
-        .write_all(response.as_bytes())
+        .write_all(&response)
         .await
         .map_err(|err| SandboxError::execution(format!("write client: {err}")))?;
     client.flush().await.ok();
@@ -479,9 +513,9 @@ async fn mitm_https(
         .map_err(|err| SandboxError::execution(format!("write upstream TLS: {err}")))?;
     upstream_tls.flush().await.ok();
     let response = read_to_end_timeout(&mut upstream_tls).await;
-    let redacted = state.credentials.redact(&response);
+    let redacted = state.credentials.redact_bytes(&response);
     tls_client
-        .write_all(redacted.as_bytes())
+        .write_all(&redacted)
         .await
         .map_err(|err| SandboxError::execution(format!("write client TLS: {err}")))?;
     tls_client.flush().await.ok();
@@ -709,9 +743,7 @@ fn rewrite_request(
         target.to_string()
     };
     let normalized = normalize_host(host);
-    let body_text = String::from_utf8_lossy(&request.body).into_owned();
-    let injected_body = state.credentials.inject(&normalized, &body_text);
-    let body_bytes = injected_body.as_bytes().to_vec();
+    let body_bytes = state.credentials.inject_bytes(&normalized, &request.body);
     let mut out = String::new();
     out.push_str(&format!("{method} {path} {version}\r\n"));
     let mut saw_host = false;
@@ -744,7 +776,7 @@ fn rewrite_request(
     bytes
 }
 
-async fn read_to_end_timeout<S: AsyncRead + Unpin>(stream: &mut S) -> String {
+async fn read_to_end_timeout<S: AsyncRead + Unpin>(stream: &mut S) -> Vec<u8> {
     let mut bytes = Vec::new();
     let mut chunk = [0u8; 8192];
     let deadline = tokio::time::Instant::now() + IO_TIMEOUT;
@@ -760,5 +792,5 @@ async fn read_to_end_timeout<S: AsyncRead + Unpin>(stream: &mut S) -> String {
             Ok(Err(_)) => break,
         }
     }
-    String::from_utf8_lossy(&bytes).into_owned()
+    bytes
 }

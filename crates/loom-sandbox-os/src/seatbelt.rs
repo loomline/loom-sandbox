@@ -10,13 +10,16 @@ use async_trait::async_trait;
 use loom_core::CancellationToken;
 use loom_sandbox_core::{
     AuditLog, ExecEvent, ExecOutcome, ExecSpec, NetworkPolicy, SandboxDriver, SandboxError,
-    SandboxHandle, SandboxMode, SandboxPolicy, WorkspaceMountMode,
+    SandboxHandle, SandboxMode, SandboxPolicy, WorkspaceMountMode, cleanup_orphaned_dirs,
+    cleanup_orphaned_dirs_with_name_fallback, effective_timeout, mark_owned_dir,
 };
 use loom_sandbox_proxy::{
     CredentialStore, NetworkApprovalBroker, ProxyConfig, ProxyHandle, start_proxy,
 };
 
-use crate::process::{SpawnedCommand, canonicalize_with_missing, run_command};
+use crate::process::{
+    SpawnedCommand, canonicalize_preserving_final, canonicalize_with_missing, run_command,
+};
 
 static NEXT_OS_SESSION: AtomicU64 = AtomicU64::new(0);
 
@@ -178,8 +181,21 @@ impl SandboxDriver for SeatbeltDriver {
             proxy = Some(handle);
         }
         let proxy_port = proxy.as_ref().map(|handle| handle.port());
-        let profile =
-            build_seatbelt_profile_for_port(&canonical_policy, &workspace_root, proxy_port);
+        let mut extra_read_literals = Vec::new();
+        if let Some(handle) = &proxy {
+            extra_read_literals.push(handle.ca_pem_path().to_path_buf());
+        }
+        let profile = build_seatbelt_profile_with_read_paths(
+            &canonical_policy,
+            &workspace_root,
+            proxy_port,
+            &extra_read_literals,
+        );
+        let base_dir = std::env::temp_dir().join("loom-sandbox-os");
+        let _ = cleanup_orphaned_dirs_with_name_fallback(&base_dir);
+        if let Some(state_dir) = &self.state_dir {
+            let _ = cleanup_orphaned_dirs(&state_dir.join("sandbox"));
+        }
         let id = NEXT_OS_SESSION.fetch_add(1, Ordering::Relaxed);
         let safe_session: String = session_id
             .chars()
@@ -191,15 +207,8 @@ impl SandboxDriver for SeatbeltDriver {
                 }
             })
             .collect();
-        let dir = std::env::temp_dir()
-            .join("loom-sandbox-os")
-            .join(format!("{safe_session}-{}-{id}", std::process::id()));
-        std::fs::create_dir_all(&dir).map_err(|err| {
-            SandboxError::execution(format!(
-                "create seatbelt profile dir {}: {err}",
-                dir.display()
-            ))
-        })?;
+        let dir = base_dir.join(format!("{safe_session}-{}-{id}", std::process::id()));
+        mark_owned_dir(&dir, std::process::id())?;
         let profile_path = dir.join("profile.sb");
         std::fs::write(&profile_path, profile).map_err(|err| {
             SandboxError::execution(format!(
@@ -238,47 +247,76 @@ impl SandboxDriver for SeatbeltDriver {
     ) -> Result<ExecOutcome, SandboxError> {
         let sandbox_exec = sandbox_exec_path()
             .ok_or_else(|| SandboxError::Unavailable("sandbox-exec binary not found".into()))?;
-        let (profile_path, policy, tracked_pids, extra_env) = self.session(handle, |session| {
-            let workdir = if spec.workdir.as_os_str().is_empty() {
-                session.workdir.clone()
-            } else {
-                canonicalize_with_missing(&spec.workdir)
-            };
-            if !workdir.is_dir() {
-                return Err(SandboxError::execution(format!(
-                    "workdir {} does not exist",
-                    workdir.display()
-                )));
+        let (profile_path, session_policy, workdir, env, tracked_pids) =
+            self.session(handle, |session| {
+                let workdir = if spec.workdir.as_os_str().is_empty() {
+                    session.workdir.clone()
+                } else {
+                    canonicalize_with_missing(&spec.workdir)
+                };
+                if !workdir.is_dir() {
+                    return Err(SandboxError::execution(format!(
+                        "workdir {} does not exist",
+                        workdir.display()
+                    )));
+                }
+                let host_env: BTreeMap<String, String> = std::env::vars().collect();
+                let mut filtered = policy_env(&session.policy, &spec.env, &host_env);
+                for (key, value) in &session.extra_env {
+                    filtered.insert(key.clone(), value.clone());
+                }
+                Ok((
+                    session.profile_path.clone(),
+                    session.policy.clone(),
+                    workdir,
+                    filtered,
+                    Arc::clone(&session.tracked_pids),
+                ))
+            })?;
+        let timeout = effective_timeout(&session_policy.limits, spec.timeout);
+        let command = if session_policy.mode == SandboxMode::DangerFullAccess {
+            SpawnedCommand {
+                program: "/bin/bash".into(),
+                args: vec!["-c".into(), spec.command],
+                workdir,
+                env,
+                timeout,
+                max_output_bytes: session_policy.limits.max_output_bytes,
+                max_memory_bytes: session_policy.limits.max_memory_bytes,
+                max_pids: session_policy.limits.max_pids,
             }
-            let host_env: BTreeMap<String, String> = std::env::vars().collect();
-            let mut filtered = policy_env(&session.policy, &spec.env, &host_env);
-            for (key, value) in &session.extra_env {
-                filtered.insert(key.clone(), value.clone());
+        } else {
+            SpawnedCommand {
+                program: sandbox_exec.to_string_lossy().into_owned(),
+                args: vec![
+                    "-f".into(),
+                    profile_path.to_string_lossy().into_owned(),
+                    "/bin/bash".into(),
+                    "-c".into(),
+                    spec.command,
+                ],
+                workdir,
+                env,
+                timeout,
+                max_output_bytes: session_policy.limits.max_output_bytes,
+                max_memory_bytes: session_policy.limits.max_memory_bytes,
+                max_pids: session_policy.limits.max_pids,
             }
-            Ok((
-                session.profile_path.clone(),
-                (session.policy.clone(), workdir, filtered),
-                Arc::clone(&session.tracked_pids),
-                session.extra_env.clone(),
-            ))
-        })?;
-        let _ = extra_env;
-        let (session_policy, workdir, env) = policy;
-        let timeout = spec.timeout.or(session_policy.limits.default_timeout);
-        let command = SpawnedCommand {
-            program: sandbox_exec.to_string_lossy().into_owned(),
-            args: vec![
-                "-f".into(),
-                profile_path.to_string_lossy().into_owned(),
-                "/bin/bash".into(),
-                "-c".into(),
-                spec.command,
-            ],
-            workdir,
-            env,
-            timeout,
         };
         run_command(command, cancel, tracked_pids, on_output).await
+    }
+
+    async fn set_network_allowlist(
+        &self,
+        handle: &SandboxHandle,
+        domains: &[String],
+    ) -> Result<(), SandboxError> {
+        self.session(handle, |session| {
+            if let Some(proxy) = &session.proxy {
+                proxy.set_session_domains(domains);
+            }
+            Ok(())
+        })
     }
 
     async fn destroy(&self, handle: &SandboxHandle) -> Result<(), SandboxError> {
@@ -292,6 +330,9 @@ impl SandboxDriver for SeatbeltDriver {
         if let Some(session) = session {
             if let Some(proxy) = &session.proxy {
                 proxy.shutdown();
+                if let Some(dir) = proxy.ca_pem_path().parent() {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
             }
             if let Ok(mut pids) = session.tracked_pids.lock() {
                 for pid in pids.drain(..) {
@@ -341,12 +382,12 @@ fn canonicalize_policy(policy: &SandboxPolicy) -> SandboxPolicy {
     out.deny_read_paths = policy
         .deny_read_paths
         .iter()
-        .map(|p| canonicalize_with_missing(p))
+        .map(|p| canonicalize_preserving_final(p))
         .collect();
     out.deny_write_paths = policy
         .deny_write_paths
         .iter()
-        .map(|p| canonicalize_with_missing(p))
+        .map(|p| canonicalize_preserving_final(p))
         .collect();
     out
 }
@@ -363,13 +404,17 @@ fn path_literal(entry: &Path) -> String {
 fn wildcard_regex(entry: &Path) -> Option<String> {
     let raw = entry.to_string_lossy();
     let prefix = raw.strip_suffix('*')?;
-    let escaped = prefix
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('.', "\\.")
-        .replace('+', "\\+")
-        .replace('(', "\\(")
-        .replace(')', "\\)");
+    let mut escaped = String::with_capacity(prefix.len() * 2);
+    for ch in prefix.chars() {
+        if matches!(
+            ch,
+            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' | '|'
+        ) {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped = escaped.replace('"', "\\\"");
     Some(format!("(regex #\"^{escaped}\")"))
 }
 
@@ -384,6 +429,17 @@ pub fn build_seatbelt_profile_for_port(
     policy: &SandboxPolicy,
     workspace_root: &Path,
     proxy_port: Option<u16>,
+) -> String {
+    build_seatbelt_profile_with_read_paths(policy, workspace_root, proxy_port, &[])
+}
+
+/// Render the SBPL profile with additional literal files (such as the session
+/// proxy CA certificate) readable by sandboxed processes.
+pub fn build_seatbelt_profile_with_read_paths(
+    policy: &SandboxPolicy,
+    workspace_root: &Path,
+    proxy_port: Option<u16>,
+    extra_read_literals: &[PathBuf],
 ) -> String {
     if policy.mode == SandboxMode::DangerFullAccess {
         return "(version 1)\n(allow default)\n".to_string();
@@ -419,6 +475,12 @@ pub fn build_seatbelt_profile_for_port(
     for path in &policy.extra_read_paths {
         out.push_str(&format!(
             " (subpath \"{}\")",
+            escape_sbpl(&path.to_string_lossy())
+        ));
+    }
+    for path in extra_read_literals {
+        out.push_str(&format!(
+            " (literal \"{}\")",
             escape_sbpl(&path.to_string_lossy())
         ));
     }
@@ -510,4 +572,37 @@ pub async fn exec_ephemeral(
     let result = driver.exec(&handle, spec, cancel, on_output).await;
     let _ = driver.destroy(&handle).await;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_grants_access_to_injected_ca_literal() {
+        let policy =
+            SandboxPolicy::workspace_default("/tmp/ws").with_network(NetworkPolicy::Allowlist {
+                domains: vec!["example.com".into()],
+                dynamic_approval: false,
+            });
+        let ca = PathBuf::from("/tmp/state/sandbox/s/proxy/loom-sandbox-ca.pem");
+        let profile = build_seatbelt_profile_with_read_paths(
+            &policy,
+            Path::new("/tmp/ws"),
+            Some(12345),
+            std::slice::from_ref(&ca),
+        );
+        assert!(
+            profile.contains(r#"(literal "/tmp/state/sandbox/s/proxy/loom-sandbox-ca.pem")"#),
+            "{profile}"
+        );
+        assert!(profile.contains(r#"(remote ip "localhost:12345")"#));
+    }
+
+    #[test]
+    fn wildcard_deny_regex_escapes_regex_metacharacters() {
+        let entry = PathBuf::from("/tmp/ws/.env[1]*");
+        let regex = wildcard_regex(&entry).expect("regex");
+        assert!(regex.contains(r"\[1\]"), "{regex}");
+    }
 }

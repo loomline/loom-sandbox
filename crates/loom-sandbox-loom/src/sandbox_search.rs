@@ -11,7 +11,7 @@ use loom_tools::path::{display_path, resolve_path, truncate_to_bytes};
 use loom_tools::search::{GlobRequest, GrepRequest, SearchBackend, glob_to_regex};
 use regex::Regex;
 
-use crate::path_policy::SandboxPathPolicy;
+use crate::path_policy::{SandboxPathPolicy, SharedPolicy};
 use crate::stats::SandboxStats;
 
 const GLOB_MAX_MATCHES: usize = 1000;
@@ -23,7 +23,7 @@ const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 /// Policy-enforcing search backend for `glob` and `grep`.
 #[derive(Clone)]
 pub struct SandboxSearchBackend {
-    path_policy: SandboxPathPolicy,
+    path_policy: SharedPolicy,
     audit: Option<Arc<AuditLog>>,
     stats: Option<Arc<SandboxStats>>,
     session_id: String,
@@ -32,7 +32,10 @@ pub struct SandboxSearchBackend {
 impl std::fmt::Debug for SandboxSearchBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SandboxSearchBackend")
-            .field("workspace_root", &self.path_policy.workspace_root())
+            .field(
+                "workspace_root",
+                &self.path_policy.snapshot().workspace_root,
+            )
             .finish()
     }
 }
@@ -40,11 +43,24 @@ impl std::fmt::Debug for SandboxSearchBackend {
 impl SandboxSearchBackend {
     pub fn new(policy: SandboxPolicy) -> Self {
         Self {
-            path_policy: SandboxPathPolicy::new(policy),
+            path_policy: SharedPolicy::new(policy),
             audit: None,
             stats: None,
             session_id: "default".to_string(),
         }
+    }
+
+    pub fn with_shared_policy(policy: SharedPolicy) -> Self {
+        Self {
+            path_policy: policy,
+            audit: None,
+            stats: None,
+            session_id: "default".to_string(),
+        }
+    }
+
+    pub fn shared_policy(&self) -> SharedPolicy {
+        self.path_policy.clone()
     }
 
     pub fn with_audit(mut self, audit: Arc<AuditLog>) -> Self {
@@ -58,8 +74,12 @@ impl SandboxSearchBackend {
         self
     }
 
-    pub fn policy(&self) -> &SandboxPolicy {
-        self.path_policy.policy()
+    pub fn policy(&self) -> SandboxPolicy {
+        self.path_policy.snapshot()
+    }
+
+    pub fn path_policy(&self) -> SandboxPathPolicy {
+        self.path_policy.path_policy()
     }
 
     fn deny_result(&self, kind: DenyKind, target: &Path, hint: impl Into<String>) -> ToolResult {
@@ -81,7 +101,7 @@ impl SandboxSearchBackend {
     }
 
     fn check_dir(&self, path: &Path) -> Result<PathBuf, Box<ToolResult>> {
-        match self.path_policy.check_read(path) {
+        match self.path_policy.path_policy().check_read(path) {
             Ok(prepared) => {
                 let meta = std::fs::symlink_metadata(&prepared).map_err(|err| {
                     Box::new(ToolResult::error(format!(
@@ -108,7 +128,7 @@ impl SandboxSearchBackend {
             Ok(_) => {}
             Err(_) => return false,
         }
-        self.path_policy.check_read_raw(path).is_ok()
+        self.path_policy.path_policy().check_read_raw(path).is_ok()
     }
 }
 
@@ -118,7 +138,11 @@ impl SearchBackend for SandboxSearchBackend {
         if cancel.is_cancelled() {
             return ToolResult::error_kind(ErrorKind::Cancelled, "glob cancelled");
         }
-        let root = self.path_policy.workspace_root().to_path_buf();
+        let root = self
+            .path_policy
+            .path_policy()
+            .workspace_root()
+            .to_path_buf();
         let base = match &request.path {
             Some(path) => match self.check_dir(&resolve_path(&root, path)) {
                 Ok(base) => base,
@@ -208,7 +232,11 @@ impl SearchBackend for SandboxSearchBackend {
             },
             None => None,
         };
-        let root = self.path_policy.workspace_root().to_path_buf();
+        let root = self
+            .path_policy
+            .path_policy()
+            .workspace_root()
+            .to_path_buf();
         let target = match &request.path {
             Some(path) => match self.check_dir(&resolve_path(&root, path)) {
                 Ok(target) => target,

@@ -9,9 +9,10 @@ use std::sync::Arc;
 use loom_core::CancellationToken;
 use loom_sandbox_container::{DockerDriver, OpenSandboxDriver};
 use loom_sandbox_core::{
-    NetworkPolicy, SandboxDriver, SandboxError, SandboxMode, SandboxPolicy, WorkspaceMountMode,
+    AuditLog, AuditRecord, CredentialBinding, NetworkPolicy, SandboxDriver, SandboxError,
+    SandboxMode, SandboxPolicy, WorkspaceMountMode,
 };
-use loom_sandbox_loom::SandboxShellBackend;
+use loom_sandbox_loom::{SandboxShellBackend, SandboxStats};
 use loom_sandbox_os::{BubblewrapDriver, SeatbeltDriver};
 use loom_tools::shell::{ShellBackend, ShellExecOutput, ShellExecRequest};
 use serde::Deserialize;
@@ -29,6 +30,7 @@ pub struct SandboxCliConfig {
     pub dynamic_approval: bool,
     pub strict_permissions: bool,
     pub confirm: bool,
+    pub credentials: Vec<CredentialBinding>,
     pub command: Vec<String>,
 }
 
@@ -45,6 +47,7 @@ impl Default for SandboxCliConfig {
             dynamic_approval: false,
             strict_permissions: false,
             confirm: false,
+            credentials: Vec::new(),
             command: Vec::new(),
         }
     }
@@ -78,6 +81,7 @@ struct FileSandbox {
     allow_domains: Vec<String>,
     dynamic_approval: Option<bool>,
     strict_permissions: Option<bool>,
+    credentials: Vec<CredentialBinding>,
 }
 
 /// Parse CLI args with deterministic priority: CLI > config file > env > defaults.
@@ -119,6 +123,12 @@ pub fn parse_config(
             .filter(|s| !s.is_empty())
             .collect();
     }
+    if let Some(value) = env.get("SANDBOX_DYNAMIC_APPROVAL") {
+        config.dynamic_approval = parse_bool(value)?;
+    }
+    if let Some(value) = env.get("SANDBOX_STRICT_PERMISSIONS") {
+        config.strict_permissions = parse_bool(value)?;
+    }
 
     // 2. Config file `[sandbox]` section.
     if let Some(text) = config_text {
@@ -153,6 +163,9 @@ pub fn parse_config(
         if let Some(value) = section.strict_permissions {
             config.strict_permissions = value;
         }
+        if !section.credentials.is_empty() {
+            config.credentials = section.credentials;
+        }
     }
 
     // 3. CLI arguments (highest precedence).
@@ -173,7 +186,14 @@ pub fn parse_config(
             "--" => break,
             "--sandbox-config" => {
                 index += 1;
-                let _ = args.get(index);
+                if args.get(index).is_none() {
+                    return Err("--sandbox-config requires a value".into());
+                }
+            }
+            other if other.starts_with("--sandbox-config=") => {
+                if other.len() <= "--sandbox-config=".len() {
+                    return Err("--sandbox-config requires a value".into());
+                }
             }
             "--sandbox-driver" => {
                 index += 1;
@@ -277,6 +297,14 @@ pub fn parse_config(
     Ok(config)
 }
 
+fn parse_bool(value: &str) -> Result<bool, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        other => Err(format!("invalid boolean value: {other}")),
+    }
+}
+
 fn parse_mount(value: &str) -> Result<WorkspaceMountMode, String> {
     match value.to_ascii_lowercase().as_str() {
         "bind" | "bind_mount" | "bind-mount" => Ok(WorkspaceMountMode::BindMount),
@@ -314,6 +342,7 @@ impl SandboxCliConfig {
             },
             _ => NetworkPolicy::Deny,
         };
+        policy.env.credentials = self.credentials.clone();
         policy
     }
 }
@@ -416,8 +445,26 @@ async fn main() -> ExitCode {
         );
         return ExitCode::SUCCESS;
     }
+    let session_id = format!(
+        "cli-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    );
+    let audit = Arc::new(AuditLog::new(&config.state_dir, &session_id));
+    if policy.mode == SandboxMode::DangerFullAccess {
+        let _ = audit.append(
+            AuditRecord::now(session_id.clone(), "mode_changed")
+                .with_target("off")
+                .with_detail("explicit --sandbox-confirm"),
+        );
+    }
     let command = config.command.join(" ");
-    let shell = SandboxShellBackend::new(Arc::clone(&driver), policy);
+    let shell = SandboxShellBackend::with_session_id(Arc::clone(&driver), policy, session_id)
+        .with_audit(Arc::clone(&audit))
+        .with_stats(Arc::new(SandboxStats::new()));
     let mut sink = |_stream, text: &str| print!("{text}");
     let outcome = shell
         .exec(
@@ -431,14 +478,7 @@ async fn main() -> ExitCode {
         )
         .await;
     let result = match outcome {
-        Ok(ShellExecOutput::Exited {
-            output, exit_code, ..
-        }) => {
-            if !output.is_empty() {
-                print!("{output}");
-            }
-            exit_code.unwrap_or(0)
-        }
+        Ok(ShellExecOutput::Exited { exit_code, .. }) => exit_code.unwrap_or(0),
         Ok(ShellExecOutput::TimedOut { .. }) => {
             eprintln!("loom-sandbox: command timed out");
             124
@@ -536,6 +576,51 @@ allow_domains = ["config.example"]
         )
         .unwrap();
         assert_eq!(parsed.mode, SandboxMode::DangerFullAccess);
+    }
+
+    #[test]
+    fn config_eq_flag_missing_value_and_credentials_are_parsed() {
+        let config = r#"
+[sandbox]
+driver = "seatbelt"
+credentials = [{ env_var = "OPENAI_API_KEY", placeholder = "ph", allowed_hosts = ["api.openai.com"] }]
+"#;
+        let parsed = parse_config(
+            &args(&["--sandbox-config=custom.toml"]),
+            &BTreeMap::new(),
+            Some(config),
+            Path::new("/cwd"),
+        )
+        .unwrap();
+        assert_eq!(parsed.driver, "seatbelt");
+        assert_eq!(parsed.credentials.len(), 1);
+        assert_eq!(
+            parsed.policy().env.credentials[0].allowed_hosts,
+            vec!["api.openai.com".to_string()]
+        );
+
+        let err = parse_config(
+            &args(&["--sandbox-config"]),
+            &BTreeMap::new(),
+            None,
+            Path::new("/cwd"),
+        )
+        .unwrap_err();
+        assert!(err.contains("--sandbox-config"), "{err}");
+    }
+
+    #[test]
+    fn boolean_env_overrides_are_validated() {
+        let env = BTreeMap::from([
+            ("SANDBOX_DYNAMIC_APPROVAL".to_string(), "true".to_string()),
+            ("SANDBOX_STRICT_PERMISSIONS".to_string(), "1".to_string()),
+        ]);
+        let parsed = parse_config(&[], &env, None, Path::new("/cwd")).unwrap();
+        assert!(parsed.dynamic_approval);
+        assert!(parsed.strict_permissions);
+
+        let env = BTreeMap::from([("SANDBOX_DYNAMIC_APPROVAL".to_string(), "maybe".to_string())]);
+        assert!(parse_config(&[], &env, None, Path::new("/cwd")).is_err());
     }
 
     #[tokio::test]

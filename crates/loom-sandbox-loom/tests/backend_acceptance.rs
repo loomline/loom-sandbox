@@ -343,3 +343,111 @@ fn stats_footer_format() {
     stats.record(loom_sandbox_core::DenyKind::Network);
     assert_eq!(stats.footer_count(), "2 (r:1 w:0 net:1)");
 }
+
+#[tokio::test]
+async fn symlink_read_denial_records_stats_and_audit_log() {
+    let ws = workspace();
+    let outside = workspace();
+    let secret = outside.path().join("secret.txt");
+    std::fs::write(&secret, b"top secret").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&secret, ws.path().join("link.txt")).unwrap();
+
+    let state = tempfile::tempdir().unwrap();
+    let audit = Arc::new(AuditLog::new(state.path(), "symlink-session"));
+    let stats = Arc::new(SandboxStats::new());
+    let backend = SandboxFsBackend::new(SandboxPolicy::workspace_default(ws.path()))
+        .with_audit(Arc::clone(&audit))
+        .with_stats(Arc::clone(&stats));
+
+    #[cfg(unix)]
+    {
+        let err = backend
+            .read_bytes(&ws.path().join("link.txt"), CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("[sandbox-denied:read]"),
+            "{}",
+            err.message
+        );
+        assert_eq!(stats.read(), 1);
+        let records = audit.read_all().unwrap();
+        assert!(
+            records
+                .iter()
+                .any(|r| r.kind == Some(loom_sandbox_core::DenyKind::Read))
+        );
+    }
+}
+
+#[tokio::test]
+async fn danger_full_access_mock_session_is_unrestricted() {
+    let ws = workspace();
+    let driver = MockDriver::new();
+    let policy = SandboxPolicy::danger_full_access(ws.path());
+    let handle = driver.prepare_session("danger", &policy).await.unwrap();
+    let cancel = CancellationToken::new();
+    driver
+        .fs_write_atomic(
+            &handle,
+            PathBuf::from("/tmp/loom-sandbox-danger-test").as_path(),
+            b"x",
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        driver
+            .fs_read(
+                &handle,
+                PathBuf::from("/tmp/loom-sandbox-danger-test").as_path(),
+                cancel
+            )
+            .await
+            .unwrap(),
+        b"x"
+    );
+}
+
+#[tokio::test]
+async fn symlinks_inside_workspace_cannot_retarget_protected_paths() {
+    let ws = workspace();
+    #[cfg(unix)]
+    {
+        std::fs::create_dir_all(ws.path().join(".real_git/hooks")).unwrap();
+        std::os::unix::fs::symlink(ws.path().join(".real_git"), ws.path().join(".git")).unwrap();
+        std::fs::write(ws.path().join("real.txt"), b"real").unwrap();
+        std::os::unix::fs::symlink(ws.path().join("real.txt"), ws.path().join("link.txt")).unwrap();
+    }
+    let backend = SandboxFsBackend::new(SandboxPolicy::workspace_default(ws.path()));
+    let cancel = CancellationToken::new();
+    #[cfg(unix)]
+    {
+        let err = backend
+            .write_atomic(
+                &ws.path().join(".git/hooks/pre-commit"),
+                b"pwn",
+                FsWriteOptions::new(ws.path(), ".git/hooks/pre-commit"),
+                cancel.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("[sandbox-denied:write]"),
+            "{}",
+            err.message
+        );
+        assert!(!ws.path().join(".real_git/hooks/pre-commit").exists());
+
+        let err = backend
+            .read_bytes(&ws.path().join("link.txt"), cancel.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("[sandbox-denied:read]"),
+            "{}",
+            err.message
+        );
+    }
+}

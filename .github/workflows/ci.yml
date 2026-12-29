@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: loom-sandbox
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/loom-harness
+          path: loom-harness
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Format
+        working-directory: loom-sandbox
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        working-directory: loom-sandbox
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test
+        working-directory: loom-sandbox
+        run: cargo test --workspace

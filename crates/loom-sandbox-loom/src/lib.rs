@@ -12,12 +12,15 @@ pub mod sandbox_search;
 pub mod sandbox_shell;
 pub mod session;
 pub mod stats;
+pub mod task;
 pub mod ui;
 
 pub use approval::{SandboxApprovalRecorder, requires_single_approval};
 pub use command::{SandboxControl, sandbox_command_spec};
 pub use network_bridge::UserInputNetworkBroker;
-pub use path_policy::{SandboxPathPolicy, canonicalize_with_missing};
+pub use path_policy::{
+    SandboxPathPolicy, SharedPolicy, canonicalize_preserving_final, canonicalize_with_missing,
+};
 pub use permission::{
     ESCALATION_ARG, SandboxPermissionOverlay, UNSANDBOXED_REASON_PREFIX, is_escalation_request,
 };
@@ -26,6 +29,7 @@ pub use sandbox_search::SandboxSearchBackend;
 pub use sandbox_shell::{SandboxShellBackend, default_policy};
 pub use session::SandboxSession;
 pub use stats::SandboxStats;
+pub use task::{SandboxTaskBackend, SandboxTaskPayload};
 pub use ui::{sandbox_footer_descriptor, sandbox_status_text, sandbox_ui_descriptors_provider};
 
 use loom_sandbox_core::SandboxPolicy;

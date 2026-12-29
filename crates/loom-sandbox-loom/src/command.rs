@@ -8,9 +8,11 @@ use loom_core::{ErrorKind, LoomError, UserInputBroker};
 use loom_protocol::results::{CommandInfo, CommandKind, CommandOutputAction};
 use loom_runtime::{CommandContext, CommandExecutionOutcome, CommandSpec, RuntimeCommandHandler};
 use loom_sandbox_core::{
-    ApplyFilter, AuditLog, NetworkPolicy, SandboxDriver, SandboxHandle, SandboxMode, SandboxPolicy,
+    ApplyFilter, AuditLog, AuditRecord, NetworkPolicy, SandboxDriver, SandboxHandle, SandboxMode,
+    SandboxPolicy,
 };
 
+use crate::path_policy::SharedPolicy;
 use crate::stats::SandboxStats;
 
 const SANDBOX_COMMAND_DESCRIPTION: &str =
@@ -20,7 +22,7 @@ const SANDBOX_COMMAND_DESCRIPTION: &str =
 pub struct SandboxControl {
     driver: Arc<dyn SandboxDriver>,
     handle: Mutex<Option<SandboxHandle>>,
-    policy: Mutex<SandboxPolicy>,
+    policy: SharedPolicy,
     stats: Arc<SandboxStats>,
     audit: Arc<AuditLog>,
     domains: Mutex<BTreeSet<String>>,
@@ -35,10 +37,20 @@ impl SandboxControl {
         stats: Arc<SandboxStats>,
         audit: Arc<AuditLog>,
     ) -> Self {
+        Self::with_shared_policy(driver, handle, SharedPolicy::new(policy), stats, audit)
+    }
+
+    pub fn with_shared_policy(
+        driver: Arc<dyn SandboxDriver>,
+        handle: Option<SandboxHandle>,
+        policy: SharedPolicy,
+        stats: Arc<SandboxStats>,
+        audit: Arc<AuditLog>,
+    ) -> Self {
         Self {
             driver,
             handle: Mutex::new(handle),
-            policy: Mutex::new(policy),
+            policy,
             stats,
             audit,
             domains: Mutex::new(BTreeSet::new()),
@@ -52,7 +64,11 @@ impl SandboxControl {
     }
 
     pub fn policy(&self) -> SandboxPolicy {
-        self.policy.lock().expect("policy lock").clone()
+        self.policy.snapshot()
+    }
+
+    pub fn shared_policy(&self) -> SharedPolicy {
+        self.policy.clone()
     }
 
     pub fn allowed_domains(&self) -> Vec<String> {
@@ -88,19 +104,41 @@ impl SandboxControl {
             ["mode", mode] => self.set_mode(mode, explicit_confirm).await,
             ["mode"] => Err(invalid("usage: /sandbox mode <ro|ws|off>")),
             ["net", "allow", domain] => {
-                let domain = domain.to_ascii_lowercase();
-                self.domains
+                let domain = self.validate_domain(domain).map_err(invalid)?;
+                let inserted = self
+                    .domains
                     .lock()
                     .expect("domains lock")
                     .insert(domain.clone());
+                if inserted && let Err(err) = self.sync_network_allowlist().await {
+                    self.domains.lock().expect("domains lock").remove(&domain);
+                    return Err(err);
+                }
+                if inserted {
+                    let _ = self.audit.append(
+                        AuditRecord::now(self.audit.session_id(), "network_allowlisted")
+                            .with_target(domain.clone()),
+                    );
+                }
                 Ok(format!(
                     "sandbox network: allowlisted {domain} for this session"
                 ))
             }
             ["net", "revoke", domain] => {
-                let domain = domain.to_ascii_lowercase();
+                let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
                 let removed = self.domains.lock().expect("domains lock").remove(&domain);
                 if removed {
+                    if let Err(err) = self.sync_network_allowlist().await {
+                        self.domains
+                            .lock()
+                            .expect("domains lock")
+                            .insert(domain.clone());
+                        return Err(err);
+                    }
+                    let _ = self.audit.append(
+                        AuditRecord::now(self.audit.session_id(), "network_revoked")
+                            .with_target(domain.clone()),
+                    );
                     Ok(format!("sandbox network: revoked {domain}"))
                 } else {
                     Ok(format!("sandbox network: {domain} was not allowlisted"))
@@ -135,10 +173,10 @@ impl SandboxControl {
                 domains,
                 dynamic_approval,
             } => format!(
-                "allowlist(static:{} dynamic:{} session:{})",
-                domains.len(),
+                "allowlist(static:[{}] dynamic:{} session:[{}])",
+                domains.join(", "),
                 dynamic_approval,
-                self.allowed_domains().len()
+                self.allowed_domains().join(", ")
             ),
         };
         format!(
@@ -152,6 +190,30 @@ impl SandboxControl {
             policy.env.credentials.len(),
             self.stats.footer_count()
         )
+    }
+
+    fn validate_domain(&self, domain: &str) -> Result<String, &'static str> {
+        let trimmed = domain.trim().trim_end_matches('.');
+        if trimmed.is_empty()
+            || trimmed.contains('/')
+            || trimmed.contains(' ')
+            || trimmed.contains("://")
+        {
+            return Err("invalid domain name");
+        }
+        Ok(trimmed.to_ascii_lowercase())
+    }
+
+    async fn sync_network_allowlist(&self) -> Result<(), LoomError> {
+        let handle = self.session_handle();
+        let Some(handle) = handle else {
+            return Ok(());
+        };
+        let domains = self.allowed_domains();
+        self.driver
+            .set_network_allowlist(&handle, &domains)
+            .await
+            .map_err(|err| LoomError::new(ErrorKind::ToolUnavailable, err.to_string()))
     }
 
     async fn confirm(&self, prompt: &str, explicit_confirm: bool) -> Result<(), LoomError> {
@@ -195,9 +257,45 @@ impl SandboxControl {
             )
             .await?;
         }
-        let mut policy = self.policy.lock().expect("policy lock");
-        policy.mode = parsed;
-        Ok(format!("sandbox mode switched to {}", parsed.as_str()))
+        let old_policy = self.policy.snapshot();
+        let mut new_policy = old_policy.clone();
+        new_policy.mode = parsed;
+        let existing_handle = self.session_handle();
+        if let Some(handle) = existing_handle {
+            self.driver
+                .destroy(&handle)
+                .await
+                .map_err(|err| LoomError::new(ErrorKind::Internal, err.to_string()))?;
+            match self
+                .driver
+                .prepare_session(&handle.session_id, &new_policy)
+                .await
+            {
+                Ok(new_handle) => {
+                    *self.handle.lock().expect("handle lock") = Some(new_handle);
+                }
+                Err(err) => {
+                    // Best-effort restore of the previous policy session; fail closed.
+                    let _ = self
+                        .driver
+                        .prepare_session(&handle.session_id, &old_policy)
+                        .await;
+                    return Err(LoomError::new(ErrorKind::Internal, err.to_string()));
+                }
+            }
+        }
+        self.policy.set(new_policy);
+        let detail = if parsed == SandboxMode::DangerFullAccess {
+            "mode switched to off (unsandboxed host execution)".to_string()
+        } else {
+            format!("mode switched to {}", parsed.as_str())
+        };
+        let _ = self.audit.append(
+            AuditRecord::now(self.audit.session_id(), "mode_changed")
+                .with_target(parsed.as_str())
+                .with_detail(detail.clone()),
+        );
+        Ok(format!("sandbox {}", detail))
     }
 
     fn audit_text(&self) -> Result<String, String> {
@@ -207,12 +305,18 @@ impl SandboxControl {
         }
         let mut lines = vec![format!("sandbox audit: {} record(s)", records.len())];
         for record in records {
+            let detail = record
+                .detail
+                .as_deref()
+                .map(|d| format!(" ({d})"))
+                .unwrap_or_default();
             lines.push(format!(
-                "  [{}] {} {} {}",
+                "  [{}] {} {} {}{}",
                 record.timestamp_ms,
                 record.event,
                 record.kind.map(|k| k.as_str()).unwrap_or("-"),
-                record.target.unwrap_or_default()
+                record.target.unwrap_or_default(),
+                detail
             ));
         }
         Ok(lines.join("\n"))

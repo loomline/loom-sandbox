@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+futures.workspace = true
 ignore.workspace = true
 libc.workspace = true
 loom-app-server.workspace = true
@@ -17,9 +18,11 @@ loom-tasks.workspace = true
 loom-tools.workspace = true
 loom-ui-contract.workspace = true
 regex.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
+futures.workspace = true
 tempfile.workspace = true

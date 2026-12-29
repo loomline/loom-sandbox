@@ -56,6 +56,8 @@ fn is_dangerous_bash(request: &PermissionRequest) -> bool {
 }
 
 fn targets_protected_path(policy: &SandboxPolicy, request: &PermissionRequest) -> bool {
+    let write_tool = matches!(request.tool_name.as_str(), "write" | "edit");
+    let read_tool = matches!(request.tool_name.as_str(), "read" | "glob" | "grep");
     for key in ["path", "file_path", "filePath"] {
         if let Some(path) = request.arguments.get(key).and_then(|v| v.as_str()) {
             let candidate = if std::path::Path::new(path).is_absolute() {
@@ -65,6 +67,25 @@ fn targets_protected_path(policy: &SandboxPolicy, request: &PermissionRequest) -
             };
             let normalized = normalize_lexical(&candidate);
             if policy.is_write_denied(&normalized) || policy.is_read_denied(&normalized) {
+                return true;
+            }
+            if write_tool && !policy.write_scope_contains(&normalized) {
+                return true;
+            }
+            if read_tool && !policy.read_scope_contains(&normalized) {
+                return true;
+            }
+        }
+    }
+    for key in ["workdir", "cwd"] {
+        if let Some(path) = request.arguments.get(key).and_then(|v| v.as_str()) {
+            let candidate = if std::path::Path::new(path).is_absolute() {
+                std::path::PathBuf::from(path)
+            } else {
+                policy.workspace_root.join(path)
+            };
+            let normalized = normalize_lexical(&candidate);
+            if policy.is_read_denied(&normalized) || !policy.read_scope_contains(&normalized) {
                 return true;
             }
         }

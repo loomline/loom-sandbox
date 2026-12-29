@@ -76,6 +76,23 @@ fn overlay_auto_allows_safe_calls_and_preserves_guards() {
         PermissionDecision::Ask { .. }
     ));
 
+    // Calls outside the configured sandbox scope stay behind approval.
+    let outside_write = request("write", serde_json::json!({"path": "/etc/passwd"}));
+    assert!(matches!(
+        overlay.overlay(&outside_write, ask.clone(), false),
+        PermissionDecision::Ask { .. }
+    ));
+    let outside_read = request("read", serde_json::json!({"file_path": "/etc/passwd"}));
+    assert!(matches!(
+        overlay.overlay(&outside_read, ask.clone(), false),
+        PermissionDecision::Ask { .. }
+    ));
+    let inside_write = request("write", serde_json::json!({"path": "src/lib.rs"}));
+    assert_eq!(
+        overlay.overlay(&inside_write, ask.clone(), false),
+        PermissionDecision::Allow
+    );
+
     // Escalation requests require explicit single-use UNSANDBOXED approval.
     let escalate = request(
         "bash",
@@ -289,5 +306,90 @@ async fn session_footer_descriptor_and_ui_provider() {
         readonly.text
     );
 
+    session.destroy().await.unwrap();
+}
+
+#[tokio::test]
+async fn mode_switch_propagates_to_shared_backends_and_footer() {
+    use loom_tools::fs::FsWriteOptions;
+
+    let ws = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let driver: Arc<dyn SandboxDriver> = Arc::new(MockDriver::new());
+    let policy = SandboxPolicy::workspace_default(ws.path());
+    let session = SandboxSession::start(driver, policy, state.path(), "shared-mode")
+        .await
+        .unwrap();
+
+    // Backends obtained before the switch must observe the updated policy.
+    let config = session.base_tools_config();
+    let fs = config.file_backend.clone().expect("file backend");
+    let target = ws.path().join("a.txt");
+    fs.write_atomic(
+        &target,
+        b"ok",
+        FsWriteOptions::new(ws.path(), "a.txt"),
+        loom_core::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    session
+        .control()
+        .execute("mode ro --confirm")
+        .await
+        .unwrap();
+    assert_eq!(session.policy().mode, SandboxMode::ReadOnly);
+    assert_eq!(session.control().policy().mode, SandboxMode::ReadOnly);
+    assert!(
+        session.footer_descriptor().text.contains("| ro |"),
+        "{}",
+        session.footer_descriptor().text
+    );
+
+    let err = fs
+        .write_atomic(
+            &target,
+            b"blocked",
+            FsWriteOptions::new(ws.path(), "a.txt"),
+            loom_core::CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.message.contains("[sandbox-denied:write]"),
+        "{}",
+        err.message
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), b"ok");
+
+    // Invalid domains are rejected; valid ones are recorded.
+    assert!(
+        session
+            .control()
+            .execute("net allow http://x")
+            .await
+            .is_err()
+    );
+    session
+        .control()
+        .execute("net allow Example.COM")
+        .await
+        .unwrap();
+    assert_eq!(session.control().allowed_domains(), vec!["example.com"]);
+
+    // Mode changes, including danger full access, are recorded.
+    session
+        .control()
+        .execute("mode off --confirm")
+        .await
+        .unwrap();
+    let records = session.audit().read_all().unwrap();
+    assert!(
+        records
+            .iter()
+            .any(|r| r.event == "mode_changed" && r.target.as_deref() == Some("off")),
+        "{records:?}"
+    );
     session.destroy().await.unwrap();
 }
