@@ -1,0 +1,9 @@
+[package]
+name = "loom-sandbox-os"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+loom-sandbox-core.workspace = true
+loom-sandbox-proxy.workspace = true

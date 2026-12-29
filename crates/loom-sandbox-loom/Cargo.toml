@@ -1,0 +1,13 @@
+[package]
+name = "loom-sandbox-loom"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+loom-core.workspace = true
+loom-runtime.workspace = true
+loom-sandbox-core.workspace = true
+loom-tasks.workspace = true
+loom-tools.workspace = true
+loom-ui-contract.workspace = true

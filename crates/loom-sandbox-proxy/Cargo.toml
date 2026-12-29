@@ -1,0 +1,9 @@
+[package]
+name = "loom-sandbox-proxy"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+loom-sandbox-core.workspace = true
+serde.workspace = true
+tokio.workspace = true

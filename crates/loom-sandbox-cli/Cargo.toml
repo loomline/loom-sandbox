@@ -1,0 +1,15 @@
+[package]
+name = "loom-sandbox-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "loom-sandbox"
+path = "src/main.rs"
+
+[dependencies]
+loom-sandbox-container.workspace = true
+loom-sandbox-core.workspace = true
+loom-sandbox-loom.workspace = true
+loom-sandbox-os.workspace = true
+tokio.workspace = true

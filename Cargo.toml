@@ -1,0 +1,33 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "process"] }
+tracing = "0.1"
+
+loom-core = { path = "../loom-harness/crates/loom-core" }
+loom-tools = { path = "../loom-harness/crates/loom-tools" }
+loom-tasks = { path = "../loom-harness/crates/loom-tasks" }
+loom-runtime = { path = "../loom-harness/crates/loom-runtime" }
+loom-ui-contract = { path = "../loom-harness/crates/loom-ui-contract" }
+
+loom-sandbox-core = { path = "crates/loom-sandbox-core" }
+loom-sandbox-proxy = { path = "crates/loom-sandbox-proxy" }
+loom-sandbox-os = { path = "crates/loom-sandbox-os" }
+loom-sandbox-container = { path = "crates/loom-sandbox-container" }
+loom-sandbox-loom = { path = "crates/loom-sandbox-loom" }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
