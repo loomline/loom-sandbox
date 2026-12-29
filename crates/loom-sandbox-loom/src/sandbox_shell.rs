@@ -178,6 +178,38 @@ impl ShellBackend for SandboxShellBackend {
                 return Err(SandboxError::denied(kind, target_str, hint).to_string());
             }
         };
+        let canonical_workdir = match std::fs::canonicalize(&workdir) {
+            Ok(path) if path == workdir => path,
+            Ok(path) => {
+                let hint = format!(
+                    "workdir {} traverses a symlink to {}",
+                    workdir.display(),
+                    path.display()
+                );
+                self.record_denial(DenyKind::Read, &workdir.display().to_string(), &hint);
+                return Err(SandboxError::denied(
+                    DenyKind::Read,
+                    workdir.display().to_string(),
+                    hint,
+                )
+                .to_string());
+            }
+            Err(err) => {
+                return Err(SandboxError::execution(format!(
+                    "workdir {} is not accessible: {err}",
+                    workdir.display()
+                ))
+                .to_string());
+            }
+        };
+        let workdir = match path_policy.check_read(&canonical_workdir) {
+            Ok(prepared) => prepared,
+            Err((kind, target, hint)) => {
+                let target_str = target.display().to_string();
+                self.record_denial(kind, &target_str, &hint);
+                return Err(SandboxError::denied(kind, target_str, hint).to_string());
+            }
+        };
         let handle = self.prepare().await.map_err(|err| err.to_string())?;
         let policy = self.policy_store.snapshot();
         let timeout = effective_timeout(&policy.limits, request.timeout);

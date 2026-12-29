@@ -65,22 +65,27 @@ impl AuditRecord {
     }
 }
 
-/// Sanitize a session id into a single safe path component so an adversarial
-/// or accidental id can never escape `<state_dir>/sandbox/`.
-fn safe_session_component(session_id: &str) -> String {
+/// Encode a session id into a single injective, safe path component so an
+/// adversarial or accidental id can never escape `<state_dir>/sandbox/` and
+/// distinct session ids never share an audit file.
+pub fn safe_session_component(session_id: &str) -> String {
+    if session_id.is_empty() {
+        return "%EMPTY".to_string();
+    }
     let mut out = String::with_capacity(session_id.len());
-    for ch in session_id.chars() {
-        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
-            out.push(ch);
+    for (index, byte) in session_id.as_bytes().iter().enumerate() {
+        let ch = *byte as char;
+        if (index == 0 && ch == '.') || (ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_')) {
+            if index == 0 && ch == '.' {
+                out.push_str("%2E");
+            } else {
+                out.push(ch);
+            }
+        } else if ch == '.' {
+            out.push('.');
         } else {
-            out.push('_');
+            out.push_str(&format!("%{byte:02X}"));
         }
-    }
-    if out.is_empty() || out == "." || out == ".." {
-        return format!("session_{out}");
-    }
-    if out.starts_with('.') {
-        out.insert(0, '_');
     }
     out
 }
@@ -128,6 +133,7 @@ impl AuditLog {
     /// Append one record after redacting sensitive detail text.
     pub fn append(&self, mut record: AuditRecord) -> Result<(), SandboxError> {
         record.session_id = self.session_id.clone();
+        record.event = redact_secrets(&record.event);
         if let Some(detail) = record.detail.take() {
             record.detail = Some(redact_secrets(&detail));
         }
@@ -182,9 +188,9 @@ impl AuditLog {
             if line.trim().is_empty() {
                 continue;
             }
-            let record: AuditRecord = serde_json::from_str(&line)
-                .map_err(|err| SandboxError::Execution(format!("parse audit log: {err}")))?;
-            records.push(record);
+            if let Ok(record) = serde_json::from_str::<AuditRecord>(&line) {
+                records.push(record);
+            }
         }
         Ok(records)
     }
@@ -221,6 +227,47 @@ mod tests {
                 .contains("super-secret-value")
         );
         assert_eq!(log.path(), tmp.join("sandbox/sess-1/audit.jsonl"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn distinct_session_ids_do_not_collide() {
+        assert_ne!(safe_session_component("a/b"), safe_session_component("a_b"));
+        assert_ne!(
+            safe_session_component("../escape"),
+            safe_session_component(".._escape")
+        );
+        assert_ne!(
+            safe_session_component(".foo"),
+            safe_session_component("_.foo")
+        );
+        assert_ne!(
+            safe_session_component(""),
+            safe_session_component("session_")
+        );
+    }
+
+    #[test]
+    fn corrupt_lines_do_not_hide_valid_audit_records() {
+        let tmp = std::env::temp_dir().join(format!(
+            "loom-sandbox-audit-corrupt-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let log = AuditLog::new(&tmp, "sess-corrupt");
+        log.append(AuditRecord::denial(
+            "ignored",
+            DenyKind::Read,
+            "/secret",
+            "blocked",
+        ))
+        .unwrap();
+        {
+            use std::io::Write;
+            let mut file = OpenOptions::new().append(true).open(log.path()).unwrap();
+            writeln!(file, "{{not-json").unwrap();
+        }
+        assert_eq!(log.read_all().unwrap().len(), 1);
         let _ = fs::remove_dir_all(&tmp);
     }
 

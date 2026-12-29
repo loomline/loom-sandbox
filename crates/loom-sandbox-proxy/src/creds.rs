@@ -113,11 +113,15 @@ impl CredentialStore {
 
     /// Byte-preserving redaction for responses that may contain binary payloads.
     pub fn redact_bytes(&self, bytes: &[u8]) -> Vec<u8> {
+        let mut secrets: Vec<&ActiveCredential> = self
+            .credentials
+            .iter()
+            .filter(|credential| !credential.real_value.is_empty())
+            .collect();
+        secrets.sort_by_key(|credential| std::cmp::Reverse(credential.real_value.len()));
         let mut out = bytes.to_vec();
-        for credential in &self.credentials {
-            if !credential.real_value.is_empty() {
-                out = replace_all_bytes(&out, credential.real_value.as_bytes(), b"[REDACTED]");
-            }
+        for credential in secrets {
+            out = replace_all_bytes(&out, credential.real_value.as_bytes(), b"[REDACTED]");
         }
         out
     }

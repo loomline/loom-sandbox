@@ -26,6 +26,7 @@ pub struct SandboxCliConfig {
     pub workspace: PathBuf,
     pub state_dir: PathBuf,
     pub network_mode: String,
+    pub network_explicit: bool,
     pub allow_domains: Vec<String>,
     pub dynamic_approval: bool,
     pub strict_permissions: bool,
@@ -43,6 +44,7 @@ impl Default for SandboxCliConfig {
             workspace: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             state_dir: default_state_dir(),
             network_mode: "deny".to_string(),
+            network_explicit: false,
             allow_domains: Vec::new(),
             dynamic_approval: false,
             strict_permissions: false,
@@ -64,13 +66,14 @@ fn default_state_dir() -> PathBuf {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct FileConfig {
     #[serde(default)]
     sandbox: FileSandbox,
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 struct FileSandbox {
     driver: Option<String>,
     mode: Option<String>,
@@ -78,10 +81,10 @@ struct FileSandbox {
     workspace: Option<String>,
     state_dir: Option<String>,
     network: Option<String>,
-    allow_domains: Vec<String>,
+    allow_domains: Option<Vec<String>>,
     dynamic_approval: Option<bool>,
     strict_permissions: Option<bool>,
-    credentials: Vec<CredentialBinding>,
+    credentials: Option<Vec<CredentialBinding>>,
 }
 
 /// Parse CLI args with deterministic priority: CLI > config file > env > defaults.
@@ -95,17 +98,20 @@ pub fn parse_config(
         workspace: cwd.to_path_buf(),
         ..SandboxCliConfig::default()
     };
+    let mut raw_mode: Option<String> = None;
+    let mut raw_mount: Option<String> = None;
+    let mut raw_network: Option<String> = None;
+    let mut network_explicit = false;
 
-    // 1. Environment variables (lowest precedence after defaults).
+    // Environment variables.
     if let Some(value) = env.get("SANDBOX_DRIVER") {
         config.driver = value.clone();
     }
     if let Some(value) = env.get("SANDBOX_MODE") {
-        config.mode =
-            SandboxMode::parse(value).ok_or_else(|| format!("invalid SANDBOX_MODE: {value}"))?;
+        raw_mode = Some(value.clone());
     }
     if let Some(value) = env.get("SANDBOX_MOUNT") {
-        config.mount_mode = parse_mount(value)?;
+        raw_mount = Some(value.clone());
     }
     if let Some(value) = env.get("SANDBOX_WORKSPACE") {
         config.workspace = resolve_against(cwd, value);
@@ -114,7 +120,8 @@ pub fn parse_config(
         config.state_dir = resolve_against(cwd, value);
     }
     if let Some(value) = env.get("SANDBOX_NETWORK") {
-        config.network_mode = value.to_ascii_lowercase();
+        raw_network = Some(value.clone());
+        network_explicit = true;
     }
     if let Some(value) = env.get("SANDBOX_ALLOW_DOMAINS") {
         config.allow_domains = value
@@ -130,7 +137,7 @@ pub fn parse_config(
         config.strict_permissions = parse_bool(value)?;
     }
 
-    // 2. Config file `[sandbox]` section.
+    // Config file `[sandbox]` section.
     if let Some(text) = config_text {
         let parsed: FileConfig =
             toml::from_str(text).map_err(|err| format!("invalid sandbox config: {err}"))?;
@@ -139,11 +146,10 @@ pub fn parse_config(
             config.driver = value;
         }
         if let Some(value) = section.mode {
-            config.mode = SandboxMode::parse(&value)
-                .ok_or_else(|| format!("invalid sandbox.mode: {value}"))?;
+            raw_mode = Some(value);
         }
         if let Some(value) = section.mount_mode {
-            config.mount_mode = parse_mount(&value)?;
+            raw_mount = Some(value);
         }
         if let Some(value) = section.workspace {
             config.workspace = resolve_against(cwd, &value);
@@ -152,10 +158,11 @@ pub fn parse_config(
             config.state_dir = resolve_against(cwd, &value);
         }
         if let Some(value) = section.network {
-            config.network_mode = value.to_ascii_lowercase();
+            raw_network = Some(value);
+            network_explicit = true;
         }
-        if !section.allow_domains.is_empty() {
-            config.allow_domains = section.allow_domains;
+        if let Some(value) = section.allow_domains {
+            config.allow_domains = value;
         }
         if let Some(value) = section.dynamic_approval {
             config.dynamic_approval = value;
@@ -163,128 +170,136 @@ pub fn parse_config(
         if let Some(value) = section.strict_permissions {
             config.strict_permissions = value;
         }
-        if !section.credentials.is_empty() {
-            config.credentials = section.credentials;
+        if let Some(value) = section.credentials {
+            config.credentials = value;
         }
     }
 
-    // 3. CLI arguments (highest precedence).
+    // CLI arguments override all lower-precedence sources.
     let mut index = 0;
-    let mut pending_overrides: Vec<(String, Option<String>)> = Vec::new();
+    let mut after_separator = false;
+    let mut cli_domains: Option<Vec<String>> = None;
+    let mut cli_mode: Option<String> = None;
+    let mut cli_mount: Option<String> = None;
+    let mut cli_network: Option<String> = None;
+    let mut cli_escalate = false;
     while index < args.len() {
         let arg = &args[index];
-        if arg == "--" {
-            config.command = args[index + 1..].to_vec();
-            break;
-        }
         index += 1;
-    }
-    index = 0;
-    while index < args.len() {
-        let arg = &args[index];
-        match arg.as_str() {
-            "--" => break,
+        if after_separator {
+            config.command.push(arg.clone());
+            continue;
+        }
+        if arg == "--" {
+            after_separator = true;
+            continue;
+        }
+        let (flag, inline_value) = match arg.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--sandbox-") => {
+                (flag, Some(value.to_string()))
+            }
+            _ => (arg.as_str(), None),
+        };
+        let mut take_value = |flag_name: &str| -> Result<String, String> {
+            if let Some(value) = inline_value.clone() {
+                if value.is_empty() {
+                    return Err(format!("{flag_name} requires a value"));
+                }
+                return Ok(value);
+            }
+            let value = args
+                .get(index)
+                .ok_or_else(|| format!("{flag_name} requires a value"))?;
+            if value.starts_with("--sandbox-") {
+                return Err(format!("{flag_name} requires a value"));
+            }
+            index += 1;
+            Ok(value.clone())
+        };
+        match flag {
             "--sandbox-config" => {
-                index += 1;
-                if args.get(index).is_none() {
+                let value = take_value("--sandbox-config")?;
+                if value.is_empty() {
                     return Err("--sandbox-config requires a value".into());
                 }
             }
-            other if other.starts_with("--sandbox-config=") => {
-                if other.len() <= "--sandbox-config=".len() {
-                    return Err("--sandbox-config requires a value".into());
-                }
-            }
-            "--sandbox-driver" => {
-                index += 1;
-                let value = args.get(index).ok_or("--sandbox-driver requires a value")?;
-                pending_overrides.push(("driver".into(), Some(value.clone())));
-            }
-            "--sandbox-mode" => {
-                index += 1;
-                let value = args.get(index).ok_or("--sandbox-mode requires a value")?;
-                pending_overrides.push(("mode".into(), Some(value.clone())));
-            }
-            "--sandbox-mount" => {
-                index += 1;
-                let value = args.get(index).ok_or("--sandbox-mount requires a value")?;
-                pending_overrides.push(("mount".into(), Some(value.clone())));
-            }
+            "--sandbox-driver" => config.driver = take_value("--sandbox-driver")?,
+            "--sandbox-mode" => cli_mode = Some(take_value("--sandbox-mode")?),
+            "--sandbox-mount" => cli_mount = Some(take_value("--sandbox-mount")?),
             "--sandbox-workspace" => {
-                index += 1;
-                let value = args
-                    .get(index)
-                    .ok_or("--sandbox-workspace requires a value")?;
-                pending_overrides.push(("workspace".into(), Some(value.clone())));
+                config.workspace = resolve_against(cwd, &take_value("--sandbox-workspace")?);
             }
             "--sandbox-state-dir" => {
-                index += 1;
-                let value = args
-                    .get(index)
-                    .ok_or("--sandbox-state-dir requires a value")?;
-                pending_overrides.push(("state_dir".into(), Some(value.clone())));
+                config.state_dir = resolve_against(cwd, &take_value("--sandbox-state-dir")?);
             }
             "--sandbox-network" => {
-                index += 1;
-                let value = args
-                    .get(index)
-                    .ok_or("--sandbox-network requires a value")?;
-                pending_overrides.push(("network".into(), Some(value.clone())));
+                cli_network = Some(take_value("--sandbox-network")?.to_ascii_lowercase());
             }
             "--sandbox-allow-domain" => {
-                index += 1;
-                let value = args
-                    .get(index)
-                    .ok_or("--sandbox-allow-domain requires a value")?;
-                pending_overrides.push(("allow_domain".into(), Some(value.clone())));
+                cli_domains
+                    .get_or_insert_with(Vec::new)
+                    .push(take_value("--sandbox-allow-domain")?);
             }
             "--sandbox-dynamic-approval" => {
-                pending_overrides.push(("dynamic_approval".into(), None));
+                config.dynamic_approval = match inline_value.as_deref() {
+                    Some(value) => parse_bool(value)?,
+                    None => true,
+                };
             }
             "--sandbox-strict-permissions" => {
-                pending_overrides.push(("strict_permissions".into(), None));
+                config.strict_permissions = match inline_value.as_deref() {
+                    Some(value) => parse_bool(value)?,
+                    None => true,
+                };
             }
-            "--sandbox-escalate" => {
-                pending_overrides.push(("escalate".into(), None));
+            "--sandbox-escalate" | "--escalate" => {
+                if inline_value.is_some() {
+                    return Err(format!("{flag} does not take a value"));
+                }
+                cli_escalate = true;
             }
-            "--sandbox-confirm" => {
-                pending_overrides.push(("confirm".into(), None));
+            "--sandbox-confirm" | "--confirm" => {
+                if inline_value.is_some() {
+                    return Err(format!("{flag} does not take a value"));
+                }
+                config.confirm = true;
             }
             other if other.starts_with("--sandbox-") => {
                 return Err(format!("unknown sandbox flag: {other}"));
             }
-            other => {
-                config.command.push(other.to_string());
-            }
-        }
-        index += 1;
-    }
-    let mut cli_domains: Vec<String> = Vec::new();
-    for (key, value) in pending_overrides {
-        match key.as_str() {
-            "driver" => config.driver = value.unwrap_or_default(),
-            "mode" => {
-                let value = value.unwrap_or_default();
-                config.mode = SandboxMode::parse(&value)
-                    .ok_or_else(|| format!("invalid --sandbox-mode: {value}"))?;
-            }
-            "mount" => config.mount_mode = parse_mount(&value.unwrap_or_default())?,
-            "workspace" => config.workspace = resolve_against(cwd, &value.unwrap_or_default()),
-            "state_dir" => config.state_dir = resolve_against(cwd, &value.unwrap_or_default()),
-            "network" => config.network_mode = value.unwrap_or_default().to_ascii_lowercase(),
-            "allow_domain" => cli_domains.push(value.unwrap_or_default()),
-            "dynamic_approval" => config.dynamic_approval = true,
-            "strict_permissions" => config.strict_permissions = true,
-            "confirm" => config.confirm = true,
-            "escalate" => {
-                // Explicit unsandboxed escalation; requires --sandbox-confirm.
-                config.mode = SandboxMode::DangerFullAccess;
-            }
-            _ => {}
+            other => config.command.push(other.to_string()),
         }
     }
-    if !cli_domains.is_empty() {
-        config.allow_domains = cli_domains;
+    if let Some(values) = cli_domains {
+        config.allow_domains = values;
+    }
+    if let Some(value) = cli_mode {
+        raw_mode = Some(value);
+    }
+    if let Some(value) = cli_mount {
+        raw_mount = Some(value);
+    }
+    if let Some(value) = cli_network {
+        raw_network = Some(value);
+    }
+    if network_explicit || raw_network.is_some() {
+        config.network_explicit = true;
+    }
+    config.mode = match raw_mode {
+        Some(value) => {
+            SandboxMode::parse(&value).ok_or_else(|| format!("invalid sandbox mode: {value}"))?
+        }
+        None => config.mode,
+    };
+    config.mount_mode = match raw_mount {
+        Some(value) => parse_mount(&value)?,
+        None => config.mount_mode,
+    };
+    if let Some(value) = raw_network {
+        config.network_mode = value.to_ascii_lowercase();
+    }
+    if cli_escalate {
+        config.mode = SandboxMode::DangerFullAccess;
     }
     if !matches!(config.network_mode.as_str(), "deny" | "allow" | "allowlist") {
         return Err(format!("invalid network mode: {}", config.network_mode));
@@ -334,16 +349,54 @@ impl SandboxCliConfig {
         };
         policy.mode = self.mode;
         policy.mount_mode = self.mount_mode;
-        policy.network = match self.network_mode.as_str() {
-            "allow" => NetworkPolicy::Allow,
-            "allowlist" => NetworkPolicy::Allowlist {
-                domains: self.allow_domains.clone(),
-                dynamic_approval: self.dynamic_approval,
-            },
-            _ => NetworkPolicy::Deny,
-        };
+        if self.mode != SandboxMode::DangerFullAccess || self.network_explicit {
+            policy.network = match self.network_mode.as_str() {
+                "allow" => NetworkPolicy::Allow,
+                "allowlist" => NetworkPolicy::Allowlist {
+                    domains: self.allow_domains.clone(),
+                    dynamic_approval: self.dynamic_approval,
+                },
+                _ => NetworkPolicy::Deny,
+            };
+        }
         policy.env.credentials = self.credentials.clone();
         policy
+    }
+}
+
+impl SandboxCliConfig {
+    pub fn permission_overlay(&self) -> loom_sandbox_loom::SandboxPermissionOverlay {
+        loom_sandbox_loom::SandboxPermissionOverlay::new(self.policy())
+            .with_strict(self.strict_permissions)
+    }
+}
+
+fn shell_quote_argument(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_+-./:=@%,".contains(&b))
+    {
+        return arg.to_string();
+    }
+    format!("'{}'", arg.replace('\'', "'\\''"))
+}
+
+fn build_shell_command(args: &[String]) -> String {
+    if args.len() == 1 {
+        return args[0].clone();
+    }
+    args.iter()
+        .map(|arg| shell_quote_argument(arg))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn exit_status_code(exit_code: Option<i32>, signal: Option<i32>) -> i32 {
+    match (exit_code, signal) {
+        (Some(code), _) => code,
+        (None, Some(signal)) => 128 + signal,
+        (None, None) => 1,
     }
 }
 
@@ -405,8 +458,16 @@ pub async fn resolve_driver(
 #[tokio::main]
 async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let env: BTreeMap<String, String> = std::env::vars().collect();
-    let config_path = find_config_path(&args);
+    let env: BTreeMap<String, String> = std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect();
+    let config_path = match find_config_path(&args) {
+        Ok(path) => path,
+        Err(err) => {
+            eprintln!("loom-sandbox: {err}");
+            return ExitCode::from(2);
+        }
+    };
     let config_text = match config_path
         .as_ref()
         .map(std::fs::read_to_string)
@@ -434,6 +495,25 @@ async fn main() -> ExitCode {
         }
     };
     let policy = config.policy();
+    let session_id = format!(
+        "cli-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    );
+    let audit = Arc::new(AuditLog::new(&config.state_dir, &session_id));
+    if policy.mode == SandboxMode::DangerFullAccess
+        && let Err(err) = audit.append(
+            AuditRecord::now(session_id.clone(), "mode_changed")
+                .with_target("off")
+                .with_detail("explicit host execution confirmation"),
+        )
+    {
+        eprintln!("loom-sandbox: failed to write required mode-change record: {err}");
+        return ExitCode::from(1);
+    }
     if config.command.is_empty() {
         println!(
             "loom-sandbox: driver={} mode={} mount={} network={} workspace={}",
@@ -445,23 +525,7 @@ async fn main() -> ExitCode {
         );
         return ExitCode::SUCCESS;
     }
-    let session_id = format!(
-        "cli-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0)
-    );
-    let audit = Arc::new(AuditLog::new(&config.state_dir, &session_id));
-    if policy.mode == SandboxMode::DangerFullAccess {
-        let _ = audit.append(
-            AuditRecord::now(session_id.clone(), "mode_changed")
-                .with_target("off")
-                .with_detail("explicit --sandbox-confirm"),
-        );
-    }
-    let command = config.command.join(" ");
+    let command = build_shell_command(&config.command);
     let shell = SandboxShellBackend::with_session_id(Arc::clone(&driver), policy, session_id)
         .with_audit(Arc::clone(&audit))
         .with_stats(Arc::new(SandboxStats::new()));
@@ -478,7 +542,9 @@ async fn main() -> ExitCode {
         )
         .await;
     let result = match outcome {
-        Ok(ShellExecOutput::Exited { exit_code, .. }) => exit_code.unwrap_or(0),
+        Ok(ShellExecOutput::Exited {
+            exit_code, signal, ..
+        }) => exit_status_code(exit_code, signal),
         Ok(ShellExecOutput::TimedOut { .. }) => {
             eprintln!("loom-sandbox: command timed out");
             124
@@ -493,18 +559,32 @@ async fn main() -> ExitCode {
     ExitCode::from(result as u8)
 }
 
-fn find_config_path(args: &[String]) -> Option<PathBuf> {
+fn find_config_path(args: &[String]) -> Result<Option<PathBuf>, String> {
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
         if arg == "--sandbox-config" {
-            return iter.next().map(PathBuf::from);
+            let value = iter
+                .next()
+                .ok_or_else(|| "--sandbox-config requires a value".to_string())?;
+            if value.is_empty() || value.starts_with("--sandbox-") {
+                return Err("--sandbox-config requires a value".into());
+            }
+            return Ok(Some(PathBuf::from(value)));
         }
         if let Some(value) = arg.strip_prefix("--sandbox-config=") {
-            return Some(PathBuf::from(value));
+            if value.is_empty() {
+                return Err("--sandbox-config requires a value".into());
+            }
+            return Ok(Some(PathBuf::from(value)));
         }
     }
-    let default = std::env::current_dir().ok()?.join(".loom-sandbox.toml");
-    default.is_file().then_some(default)
+    let default = std::env::current_dir()
+        .ok()
+        .map(|cwd| cwd.join(".loom-sandbox.toml"));
+    Ok(default.filter(|path| path.is_file()))
 }
 
 #[cfg(test)]
@@ -621,6 +701,133 @@ credentials = [{ env_var = "OPENAI_API_KEY", placeholder = "ph", allowed_hosts =
 
         let env = BTreeMap::from([("SANDBOX_DYNAMIC_APPROVAL".to_string(), "maybe".to_string())]);
         assert!(parse_config(&[], &env, None, Path::new("/cwd")).is_err());
+    }
+
+    #[test]
+    fn separator_preserves_order_and_multi_arg_command_quoting() {
+        let parsed = parse_config(
+            &args(&["echo", "--", "hi"]),
+            &BTreeMap::new(),
+            None,
+            Path::new("/cwd"),
+        )
+        .unwrap();
+        assert_eq!(parsed.command, vec!["echo".to_string(), "hi".to_string()]);
+
+        let parsed = parse_config(
+            &args(&["--", "printf", "%s\n", "a b"]),
+            &BTreeMap::new(),
+            None,
+            Path::new("/cwd"),
+        )
+        .unwrap();
+        assert_eq!(build_shell_command(&parsed.command), "printf '%s\n' 'a b'");
+
+        let parsed = parse_config(
+            &args(&["--", "echo hello"]),
+            &BTreeMap::new(),
+            None,
+            Path::new("/cwd"),
+        )
+        .unwrap();
+        assert_eq!(build_shell_command(&parsed.command), "echo hello");
+    }
+
+    #[test]
+    fn config_path_after_separator_is_not_loaded() {
+        assert_eq!(
+            find_config_path(&args(&["--", "echo", "--sandbox-config", "/tmp/x.toml"])).unwrap(),
+            None
+        );
+        assert!(find_config_path(&args(&["--sandbox-config="])).is_err());
+    }
+
+    #[test]
+    fn equals_flags_aliases_and_fail_closed_config_parsing() {
+        let parsed = parse_config(
+            &args(&[
+                "--sandbox-driver=seatbelt",
+                "--sandbox-mode=ws",
+                "--sandbox-confirm",
+            ]),
+            &BTreeMap::new(),
+            None,
+            Path::new("/cwd"),
+        )
+        .unwrap();
+        assert_eq!(parsed.driver, "seatbelt");
+        assert_eq!(parsed.mode, SandboxMode::WorkspaceWrite);
+
+        let parsed = parse_config(
+            &args(&["--sandbox-mode=off", "--confirm"]),
+            &BTreeMap::new(),
+            None,
+            Path::new("/cwd"),
+        )
+        .unwrap();
+        assert_eq!(parsed.mode, SandboxMode::DangerFullAccess);
+
+        let err = parse_config(
+            &args(&[]),
+            &BTreeMap::new(),
+            Some("[sandbox]\ndrive = \"seatbelt\"\n"),
+            Path::new("/cwd"),
+        )
+        .unwrap_err();
+        assert!(err.contains("invalid sandbox config"), "{err}");
+    }
+
+    #[test]
+    fn empty_config_list_overrides_env_and_higher_layer_wins_invalid_lower() {
+        let env = BTreeMap::from([
+            (
+                "SANDBOX_ALLOW_DOMAINS".to_string(),
+                "env.example".to_string(),
+            ),
+            ("SANDBOX_MODE".to_string(), "bogus".to_string()),
+        ]);
+        let parsed = parse_config(
+            &args(&["--sandbox-mode", "ws"]),
+            &env,
+            Some("[sandbox]\nallow_domains = []\n"),
+            Path::new("/cwd"),
+        )
+        .unwrap();
+        assert_eq!(parsed.mode, SandboxMode::WorkspaceWrite);
+        assert!(parsed.allow_domains.is_empty());
+    }
+
+    #[test]
+    fn danger_policy_keeps_host_network_default_unless_explicit() {
+        let parsed = parse_config(
+            &args(&["--sandbox-mode", "off", "--sandbox-confirm"]),
+            &BTreeMap::new(),
+            None,
+            Path::new("/cwd"),
+        )
+        .unwrap();
+        assert!(matches!(parsed.policy().network, NetworkPolicy::Allow));
+        let parsed = parse_config(
+            &args(&[
+                "--sandbox-mode",
+                "off",
+                "--sandbox-confirm",
+                "--sandbox-network",
+                "deny",
+            ]),
+            &BTreeMap::new(),
+            None,
+            Path::new("/cwd"),
+        )
+        .unwrap();
+        assert!(matches!(parsed.policy().network, NetworkPolicy::Deny));
+    }
+
+    #[test]
+    fn signal_termination_maps_to_non_zero_status() {
+        assert_eq!(exit_status_code(None, Some(15)), 143);
+        assert_eq!(exit_status_code(None, None), 1);
+        assert_eq!(exit_status_code(Some(0), Some(9)), 0);
     }
 
     #[tokio::test]

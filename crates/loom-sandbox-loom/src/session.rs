@@ -4,6 +4,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use loom_core::UserInputBroker;
 use loom_sandbox_core::{AuditLog, SandboxDriver, SandboxError, SandboxHandle, SandboxPolicy};
 use loom_tools::BaseToolsConfig;
 use loom_ui_contract::UiDescriptor;
@@ -36,6 +37,16 @@ impl SandboxSession {
         state_dir: impl AsRef<Path>,
         session_id: impl Into<String>,
     ) -> Result<Self, SandboxError> {
+        Self::start_with_confirmation(driver, policy, state_dir, session_id, None).await
+    }
+
+    pub async fn start_with_confirmation(
+        driver: Arc<dyn SandboxDriver>,
+        policy: SandboxPolicy,
+        state_dir: impl AsRef<Path>,
+        session_id: impl Into<String>,
+        confirmation: Option<Arc<dyn UserInputBroker>>,
+    ) -> Result<Self, SandboxError> {
         driver.probe().await?;
         let session_id = session_id.into();
         let audit = Arc::new(AuditLog::new(state_dir, &session_id));
@@ -51,13 +62,17 @@ impl SandboxSession {
             .with_stats(Arc::clone(&stats)),
         );
         let handle = shell.prepare().await?;
-        let control = Arc::new(SandboxControl::with_shared_policy(
+        let mut control = SandboxControl::with_shared_policy(
             Arc::clone(&driver),
             Some(handle.clone()),
             shared.clone(),
             Arc::clone(&stats),
             Arc::clone(&audit),
-        ));
+        );
+        if let Some(broker) = confirmation {
+            control = control.with_confirmation(broker);
+        }
+        let control = Arc::new(control);
         Ok(Self {
             session_id,
             driver,
@@ -122,6 +137,11 @@ impl SandboxSession {
                     .with_audit(Arc::clone(&self.audit)),
             ))
             .with_shell_backend(Arc::clone(&self.shell) as Arc<dyn loom_tools::ShellBackend>)
+    }
+
+    pub fn permission_overlay(&self) -> crate::permission::SandboxPermissionOverlay {
+        crate::permission::SandboxPermissionOverlay::with_shared_policy(self.policy.clone())
+            .with_audit(Arc::clone(&self.audit))
     }
 
     pub fn footer_descriptor(&self) -> UiDescriptor {

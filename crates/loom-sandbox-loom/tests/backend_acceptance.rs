@@ -451,3 +451,86 @@ async fn symlinks_inside_workspace_cannot_retarget_protected_paths() {
         );
     }
 }
+
+#[tokio::test]
+async fn base_tools_config_without_session_installs_fail_closed_shell() {
+    let ws = workspace();
+    let state = workspace();
+    let policy = SandboxPolicy::workspace_default(ws.path());
+    let audit = Arc::new(AuditLog::new(state.path(), "base-tools"));
+    let stats = Arc::new(SandboxStats::new());
+    let config = loom_sandbox_loom::sandbox_base_tools_config(policy, stats, audit);
+    let shell = config.shell_backend.clone().expect("shell backend");
+    let mut sink = |_stream, _text: &str| {};
+    let err = shell
+        .exec(
+            ShellExecRequest {
+                command: "echo host".into(),
+                workdir: ws.path().to_path_buf(),
+                timeout: None,
+            },
+            CancellationToken::new(),
+            &mut sink,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("unavailable"), "{err}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn search_rejects_symlinked_search_root() {
+    let ws = workspace();
+    let outside = workspace();
+    std::fs::write(outside.path().join("secret.txt"), b"needle").unwrap();
+    std::os::unix::fs::symlink(outside.path(), ws.path().join("escape-dir")).unwrap();
+    let backend = SandboxSearchBackend::new(SandboxPolicy::workspace_default(ws.path()));
+    let result = backend
+        .glob(
+            GlobRequest {
+                root: ws.path().to_path_buf(),
+                pattern: "**/*.txt".into(),
+                path: Some("escape-dir".into()),
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    let text = result
+        .content
+        .iter()
+        .map(|c| match c {
+            loom_core::ContentBlock::Text { text } => text.clone(),
+            _ => String::new(),
+        })
+        .collect::<String>();
+    assert!(text.contains("[sandbox-denied:read]"), "{text}");
+    assert!(!text.contains("secret.txt"), "{text}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shell_rejects_symlinked_workdir() {
+    let ws = workspace();
+    let outside = workspace();
+    std::os::unix::fs::symlink(outside.path(), ws.path().join("linked-workdir")).unwrap();
+    let driver = Arc::new(MockDriver::new());
+    let shell = SandboxShellBackend::with_session_id(
+        driver,
+        SandboxPolicy::workspace_default(ws.path()),
+        "symlink-workdir",
+    );
+    let mut sink = |_stream, _text: &str| {};
+    let err = shell
+        .exec(
+            ShellExecRequest {
+                command: "pwd".into(),
+                workdir: ws.path().join("linked-workdir"),
+                timeout: None,
+            },
+            CancellationToken::new(),
+            &mut sink,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("[sandbox-denied:read]"), "{err}");
+}

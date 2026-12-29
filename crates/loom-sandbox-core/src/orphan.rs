@@ -17,7 +17,20 @@ pub fn mark_owned_dir(dir: &Path, pid: u32) -> Result<(), SandboxError> {
     fs::create_dir_all(dir).map_err(|err| {
         SandboxError::execution(format!("create resource dir {}: {err}", dir.display()))
     })?;
-    fs::write(dir.join(OWNER_MARKER_FILE), pid.to_string()).map_err(|err| {
+    if fs::symlink_metadata(dir).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(SandboxError::execution(format!(
+            "refusing to own resource directory through symlink: {}",
+            dir.display()
+        )));
+    }
+    let marker_path = dir.join(OWNER_MARKER_FILE);
+    if fs::symlink_metadata(&marker_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(SandboxError::execution(format!(
+            "refusing to write owner marker through symlink: {}",
+            marker_path.display()
+        )));
+    }
+    fs::write(&marker_path, pid.to_string()).map_err(|err| {
         SandboxError::execution(format!("write owner marker in {}: {err}", dir.display()))
     })
 }
@@ -82,7 +95,11 @@ fn cleanup(base: &Path, name_fallback: bool) -> Vec<PathBuf> {
     let mut removed = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_dir() {
+        let is_real_dir = entry
+            .file_type()
+            .map(|kind| kind.is_dir() && !kind.is_symlink())
+            .unwrap_or(false);
+        if !is_real_dir {
             continue;
         }
         if orphaned_owner_pid(&path, name_fallback).is_some() {
@@ -96,7 +113,11 @@ fn cleanup(base: &Path, name_fallback: bool) -> Vec<PathBuf> {
             if let Ok(children) = fs::read_dir(&path) {
                 for child in children.flatten() {
                     let child_path = child.path();
-                    if child_path.is_dir()
+                    let child_is_dir = child
+                        .file_type()
+                        .map(|kind| kind.is_dir() && !kind.is_symlink())
+                        .unwrap_or(false);
+                    if child_is_dir
                         && marker_pid(&child_path).is_some_and(|pid| !pid_alive(pid))
                         && fs::remove_dir_all(&child_path).is_ok()
                     {
@@ -132,5 +153,20 @@ mod tests {
         assert!(live.exists());
         assert!(!stale.exists());
         assert!(!marked_stale.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_does_not_follow_symlinked_directories() {
+        let base = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let child = outside.path().join("child");
+        fs::create_dir_all(&child).unwrap();
+        mark_owned_dir(&child, 1_999_999_999).unwrap();
+        std::os::unix::fs::symlink(outside.path(), base.path().join("escape")).unwrap();
+
+        let removed = cleanup_orphaned_dirs(base.path());
+        assert!(!removed.contains(&child));
+        assert!(child.exists());
     }
 }

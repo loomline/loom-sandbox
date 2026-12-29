@@ -261,3 +261,90 @@ async fn seatbelt_allowlist_network_routes_through_local_proxy() {
 
     driver.destroy(&handle).await.unwrap();
 }
+
+#[tokio::test]
+async fn seatbelt_rejects_workdir_outside_scope() {
+    let ws = tempfile::tempdir().unwrap();
+    let driver = SeatbeltDriver::new();
+    let handle = driver
+        .prepare_session(
+            "seatbelt-workdir",
+            &SandboxPolicy::workspace_default(ws.path()),
+        )
+        .await
+        .unwrap();
+    let mut sink = |_event| {};
+    let err = driver
+        .exec(
+            &handle,
+            ExecSpec {
+                command: "pwd".into(),
+                workdir: PathBuf::from("/etc"),
+                env: BTreeMap::new(),
+                timeout: None,
+            },
+            CancellationToken::new(),
+            &mut sink,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("[sandbox-denied:read]"), "{err}");
+    driver.destroy(&handle).await.unwrap();
+}
+
+#[tokio::test]
+async fn native_driver_forwards_session_network_allowlist() {
+    use loom_sandbox_core::NetworkPolicy;
+    use loom_sandbox_os::NativeOsDriver;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let ws = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            let body = "native-ok";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+    let driver = NativeOsDriver::new();
+    let policy =
+        SandboxPolicy::workspace_default(ws.path()).with_network(NetworkPolicy::Allowlist {
+            domains: Vec::new(),
+            dynamic_approval: false,
+        });
+    let handle = driver
+        .prepare_session("native-allowlist", &policy)
+        .await
+        .unwrap();
+    driver
+        .set_network_allowlist(&handle, &["127.0.0.1".to_string()])
+        .await
+        .unwrap();
+    let mut sink = |_event| {};
+    let out = driver
+        .exec(
+            &handle,
+            ExecSpec {
+                command: format!("curl -sS http://127.0.0.1:{port}/hello"),
+                workdir: PathBuf::new(),
+                env: BTreeMap::new(),
+                timeout: Some(Duration::from_secs(10)),
+            },
+            CancellationToken::new(),
+            &mut sink,
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.exit_code, Some(0), "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("native-ok"), "{}", out.stdout);
+    driver.destroy(&handle).await.unwrap();
+}

@@ -116,7 +116,32 @@ impl SandboxSearchBackend {
                         "refusing to search through symlink",
                     )));
                 }
-                Ok(prepared)
+                let canonical = std::fs::canonicalize(&prepared).map_err(|err| {
+                    Box::new(ToolResult::error(format!(
+                        "failed to resolve {}: {err}",
+                        path.display()
+                    )))
+                })?;
+                if canonical != prepared {
+                    return Err(Box::new(self.deny_result(
+                        DenyKind::Read,
+                        &prepared,
+                        "refusing to search through symlinked path component",
+                    )));
+                }
+                if self
+                    .path_policy
+                    .path_policy()
+                    .check_read_raw(&canonical)
+                    .is_err()
+                {
+                    return Err(Box::new(self.deny_result(
+                        DenyKind::Read,
+                        &canonical,
+                        "search root resolves outside the sandbox read scope",
+                    )));
+                }
+                Ok(canonical)
             }
             Err((kind, target, hint)) => Err(Box::new(self.deny_result(kind, &target, hint))),
         }
@@ -300,7 +325,7 @@ impl SearchBackend for SandboxSearchBackend {
                     _ => continue,
                 };
                 let _ = meta;
-                let bytes = match std::fs::read(&path) {
+                let bytes = match read_file_nofollow(&path) {
                     Ok(bytes) => bytes,
                     Err(_) => continue,
                 };
@@ -329,6 +354,90 @@ impl SearchBackend for SandboxSearchBackend {
         .await
         .unwrap_or_else(|err| ToolResult::error(format!("grep task failed: {err}")))
     }
+}
+
+#[cfg(unix)]
+fn read_file_nofollow(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::ffi::CString;
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut components = Vec::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::RootDir | std::path::Component::CurDir => {}
+            std::path::Component::Normal(part) => components.push(part.to_os_string()),
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "path contains unsupported components",
+                ));
+            }
+        }
+    }
+    if components.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "cannot read filesystem root",
+        ));
+    }
+    let root = CString::new("/").expect("root cstring");
+    let root_fd = unsafe {
+        libc::open(
+            root.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut dir_fd = unsafe { OwnedFd::from_raw_fd(root_fd) };
+    let last = components.len() - 1;
+    for name in &components[..last] {
+        let cname = CString::new(name.as_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "interior NUL byte")
+        })?;
+        let fd = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                cname.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        dir_fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    }
+    let cname = CString::new(components[last].as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "interior NUL byte"))?;
+    let fd = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            cname.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+#[cfg(not(unix))]
+fn read_file_nofollow(path: &Path) -> std::io::Result<Vec<u8>> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing non-regular or symlink path",
+        ));
+    }
+    std::fs::read(path)
 }
 
 fn normalize_pattern(raw: &str) -> String {

@@ -77,6 +77,18 @@ pub(crate) async fn run_command(
         SandboxError::execution(format!("failed to spawn {}: {err}", spec.program))
     })?;
     let pid = child.id();
+    struct KillGuard {
+        pid: Option<u32>,
+        armed: bool,
+    }
+    impl Drop for KillGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                kill_group(self.pid);
+            }
+        }
+    }
+    let mut kill_guard = KillGuard { pid, armed: true };
     if let Some(pid) = pid
         && let Ok(mut pids) = tracked_pids.lock()
     {
@@ -195,6 +207,7 @@ pub(crate) async fn run_command(
         pids.retain(|p| *p != pid);
     }
     if let Some(error) = wait_error {
+        kill_guard.armed = false;
         return Err(SandboxError::execution(format!(
             "wait for {}: {error}",
             spec.program
@@ -210,6 +223,7 @@ pub(crate) async fn run_command(
     }
     outcome.stdout = stdout_text;
     outcome.stderr = stderr_text;
+    kill_guard.armed = false;
     Ok(outcome)
 }
 

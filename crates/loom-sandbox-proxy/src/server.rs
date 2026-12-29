@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use loom_sandbox_core::{
     AuditLog, AuditRecord, DenyKind, NetworkPolicy, OWNER_MARKER_FILE, SandboxError, SandboxPolicy,
-    mark_owned_dir,
+    mark_owned_dir, safe_session_component,
 };
 use rustls::ClientConfig;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -99,10 +99,11 @@ impl ProxyState {
                 if host_allowed(&host, domains) {
                     return true;
                 }
-                if let Ok(allowed) = self.session_allowed.lock()
-                    && allowed.contains(&host)
-                {
-                    return true;
+                if let Ok(allowed) = self.session_allowed.lock() {
+                    let domains: Vec<String> = allowed.iter().cloned().collect();
+                    if host_allowed(&host, &domains) {
+                        return true;
+                    }
                 }
                 // Reject raw IP literals unless explicitly allowlisted above.
                 if host.parse::<std::net::IpAddr>().is_ok() {
@@ -221,6 +222,9 @@ impl ProxyHandle {
     /// (never real credential values).
     pub fn env_overrides(&self) -> BTreeMap<String, String> {
         let mut env = BTreeMap::new();
+        for (key, value) in self.state.credentials.sandbox_env() {
+            env.insert(key, value);
+        }
         let url = self.proxy_url();
         for key in [
             "HTTP_PROXY",
@@ -242,9 +246,6 @@ impl ProxyHandle {
             "REQUESTS_CA_BUNDLE",
         ] {
             env.insert(key.to_string(), ca_path.clone());
-        }
-        for (key, value) in self.state.credentials.sandbox_env() {
-            env.insert(key, value);
         }
         env
     }
@@ -297,13 +298,13 @@ impl Drop for ProxyHandle {
         if let Some(task) = &self.task {
             task.abort();
         }
-        if self
-            .ca_pem_path
-            .parent()
-            .is_some_and(|dir| dir.join(OWNER_MARKER_FILE).exists())
-            && let Some(dir) = self.ca_pem_path.parent()
-        {
-            let _ = std::fs::remove_dir_all(dir);
+        if let Some(dir) = self.ca_pem_path.parent() {
+            let marker = dir.join(OWNER_MARKER_FILE);
+            if marker.exists() {
+                let _ = std::fs::remove_file(&self.ca_pem_path);
+                let _ = std::fs::remove_file(&marker);
+                let _ = std::fs::remove_dir(dir);
+            }
         }
     }
 }
@@ -311,10 +312,11 @@ impl Drop for ProxyHandle {
 /// Start the filtering proxy on a random loopback port.
 pub async fn start_proxy(config: ProxyConfig) -> Result<ProxyHandle, SandboxError> {
     let ca = SessionCa::generate()?;
+    let safe_session = safe_session_component(&config.session_id);
     let ca_dir = if config.state_dir.as_os_str().is_empty() {
         std::env::temp_dir()
             .join("loom-sandbox-proxy")
-            .join(&config.session_id)
+            .join(safe_session)
     } else {
         config.state_dir.clone()
     };
@@ -393,6 +395,14 @@ async fn handle_http(mut client: TcpStream, state: Arc<ProxyState>) -> Result<()
         Ok(head) => head,
         Err(_) => return Ok(()),
     };
+    if validate_head(&head).is_err() {
+        let _ = client
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        return Ok(());
+    }
     let Some((method, target, version)) = parse_request_line(&head) else {
         let _ = client
             .write_all(
@@ -448,8 +458,27 @@ async fn handle_http(mut client: TcpStream, state: Arc<ProxyState>) -> Result<()
             .await;
         return Ok(());
     }
-    let request = read_http_request_with_body(&head, leftover, &mut client).await?;
-    let rewritten = rewrite_request(&state, &host, &method, &target, &version, request, None);
+    let request = match read_http_request_with_body(&head, leftover, &mut client).await {
+        Ok(request) => request,
+        Err(_) => {
+            let _ = client
+                .write_all(
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            return Ok(());
+        }
+    };
+    let authority = host_header_value(&host, port, 80);
+    let rewritten = rewrite_request(
+        &state,
+        &host,
+        &method,
+        &target,
+        &version,
+        request,
+        Some(&authority),
+    );
     let mut upstream = TcpStream::connect((host.as_str(), port))
         .await
         .map_err(|err| SandboxError::execution(format!("connect upstream {host}:{port}: {err}")))?;
@@ -459,7 +488,7 @@ async fn handle_http(mut client: TcpStream, state: Arc<ProxyState>) -> Result<()
         .map_err(|err| SandboxError::execution(format!("write upstream: {err}")))?;
     upstream.flush().await.ok();
     let response = read_to_end_timeout(&mut upstream).await;
-    let response = state.credentials.redact_bytes(&response);
+    let response = redact_http_response(&response, &state.credentials);
     client
         .write_all(&response)
         .await
@@ -484,10 +513,14 @@ async fn mitm_https(
         Ok(head) => head,
         Err(_) => return Ok(()),
     };
+    if validate_head(&head).is_err() {
+        return Ok(());
+    }
     let Some((method, target, version)) = parse_request_line(&head) else {
         return Ok(());
     };
     let request = read_http_request_with_body(&head, leftover, &mut tls_client).await?;
+    let authority = host_header_value(host, port, 443);
     let rewritten = rewrite_request(
         &state,
         host,
@@ -495,7 +528,7 @@ async fn mitm_https(
         &target,
         &version,
         request,
-        Some(host),
+        Some(&authority),
     );
     let upstream_tcp = TcpStream::connect((host, port))
         .await
@@ -513,7 +546,7 @@ async fn mitm_https(
         .map_err(|err| SandboxError::execution(format!("write upstream TLS: {err}")))?;
     upstream_tls.flush().await.ok();
     let response = read_to_end_timeout(&mut upstream_tls).await;
-    let redacted = state.credentials.redact_bytes(&response);
+    let redacted = redact_http_response(&response, &state.credentials);
     tls_client
         .write_all(&redacted)
         .await
@@ -629,6 +662,131 @@ fn find_header_end(buffer: &[u8]) -> Option<usize> {
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
         .map(|pos| pos + 4)
+}
+
+fn valid_token(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+fn validate_head(head: &str) -> Result<(), ()> {
+    if head.contains('\0') || head.contains('\u{fffd}') {
+        return Err(());
+    }
+    let bytes = head.as_bytes();
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte == b'\r' && bytes.get(index + 1) != Some(&b'\n') {
+            return Err(());
+        }
+        if *byte == b'\n' && index > 0 && bytes[index - 1] != b'\r' {
+            return Err(());
+        }
+    }
+    let lines: Vec<&str> = head.split("\r\n").collect();
+    let Some(request_line) = lines.first() else {
+        return Err(());
+    };
+    let mut request_parts = request_line.split(' ');
+    let Some(method) = request_parts.next() else {
+        return Err(());
+    };
+    let Some(target) = request_parts.next() else {
+        return Err(());
+    };
+    let Some(version) = request_parts.next() else {
+        return Err(());
+    };
+    if request_parts.next().is_some()
+        || target.contains(char::is_whitespace)
+        || !valid_token(method)
+        || !(version == "HTTP/1.0" || version == "HTTP/1.1")
+    {
+        return Err(());
+    }
+    let mut content_length: Option<&str> = None;
+    let mut host_count = 0usize;
+    for line in lines.iter().skip(1) {
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            return Err(());
+        }
+        let Some((key, value)) = line.split_once(':') else {
+            return Err(());
+        };
+        if !valid_token(key.trim()) {
+            return Err(());
+        }
+        let value = value.trim();
+        if value.bytes().any(|b| b < 0x20 && b != b'\t' || b == 0x7f) {
+            return Err(());
+        }
+        if key.trim().eq_ignore_ascii_case("transfer-encoding") {
+            return Err(());
+        }
+        if key.trim().eq_ignore_ascii_case("content-length") {
+            if value.is_empty() || value.bytes().any(|b| !b.is_ascii_digit()) {
+                return Err(());
+            }
+            if content_length.is_some() {
+                return Err(());
+            }
+            content_length = Some(value);
+        }
+        if key.trim().eq_ignore_ascii_case("host") {
+            host_count += 1;
+            if host_count > 1 {
+                return Err(());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn host_header_value(host: &str, port: u16, default_port: u16) -> String {
+    let host_part = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    if port == default_port {
+        host_part
+    } else {
+        format!("{host_part}:{port}")
+    }
+}
+
+fn redact_http_response(response: &[u8], credentials: &CredentialStore) -> Vec<u8> {
+    let Some(pos) = response.windows(4).position(|window| window == b"\r\n\r\n") else {
+        return credentials.redact_bytes(response);
+    };
+    let body_start = pos + 4;
+    let head = String::from_utf8_lossy(&response[..pos]);
+    let redacted_heads = credentials.redact(&head);
+    let mut head_bytes = Vec::new();
+    for line in redacted_heads.split("\r\n") {
+        if let Some((key, _)) = line.split_once(':')
+            && key.trim().eq_ignore_ascii_case("content-length")
+        {
+            continue;
+        }
+        head_bytes.extend_from_slice(line.as_bytes());
+        head_bytes.extend_from_slice(b"\r\n");
+    }
+    let body = credentials.redact_bytes(&response[body_start..]);
+    let had_content_length = head.lines().any(|line| {
+        line.split_once(':')
+            .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case("content-length"))
+    });
+    if had_content_length {
+        head_bytes.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
+    }
+    head_bytes.extend_from_slice(b"\r\n");
+    head_bytes.extend_from_slice(&body);
+    head_bytes
 }
 
 fn parse_request_line(head: &str) -> Option<(String, String, String)> {
@@ -754,13 +912,24 @@ fn rewrite_request(
         {
             continue;
         }
-        let injected = state.credentials.inject(&normalized, value);
         if key.eq_ignore_ascii_case("host") {
             saw_host = true;
-            let host_value = host_override.map(str::to_string).unwrap_or(injected);
+            let host_value = host_override
+                .map(str::to_string)
+                .unwrap_or_else(|| host.to_string());
             out.push_str(&format!("Host: {host_value}\r\n"));
             continue;
         }
+        if key.eq_ignore_ascii_case("transfer-encoding")
+            || key.eq_ignore_ascii_case("te")
+            || key.eq_ignore_ascii_case("trailer")
+            || key.eq_ignore_ascii_case("upgrade")
+            || key.eq_ignore_ascii_case("keep-alive")
+            || key.eq_ignore_ascii_case("proxy-authorization")
+        {
+            continue;
+        }
+        let injected = state.credentials.inject(&normalized, value);
         out.push_str(&format!("{key}: {injected}\r\n"));
     }
     if !saw_host {

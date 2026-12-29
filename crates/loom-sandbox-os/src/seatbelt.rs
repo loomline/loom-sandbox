@@ -12,6 +12,7 @@ use loom_sandbox_core::{
     AuditLog, ExecEvent, ExecOutcome, ExecSpec, NetworkPolicy, SandboxDriver, SandboxError,
     SandboxHandle, SandboxMode, SandboxPolicy, WorkspaceMountMode, cleanup_orphaned_dirs,
     cleanup_orphaned_dirs_with_name_fallback, effective_timeout, mark_owned_dir,
+    safe_session_component,
 };
 use loom_sandbox_proxy::{
     CredentialStore, NetworkApprovalBroker, ProxyConfig, ProxyHandle, start_proxy,
@@ -173,7 +174,10 @@ impl SandboxDriver for SeatbeltDriver {
                 interactive: self.interactive,
                 audit,
                 credentials,
-                state_dir: state_dir.join("sandbox").join(session_id).join("proxy"),
+                state_dir: state_dir
+                    .join("sandbox")
+                    .join(safe_session_component(session_id))
+                    .join("proxy"),
                 extra_upstream_ca_pem: None,
             };
             let handle = start_proxy(config).await?;
@@ -195,6 +199,16 @@ impl SandboxDriver for SeatbeltDriver {
         let _ = cleanup_orphaned_dirs_with_name_fallback(&base_dir);
         if let Some(state_dir) = &self.state_dir {
             let _ = cleanup_orphaned_dirs(&state_dir.join("sandbox"));
+        }
+        let mut previous_session = {
+            let mut guard = self
+                .sessions
+                .lock()
+                .map_err(|_| SandboxError::execution("seatbelt session lock poisoned"))?;
+            guard.remove(session_id)
+        };
+        if let Some(previous) = previous_session.take() {
+            cleanup_seatbelt_session(previous);
         }
         let id = NEXT_OS_SESSION.fetch_add(1, Ordering::Relaxed);
         let safe_session: String = session_id
@@ -260,7 +274,15 @@ impl SandboxDriver for SeatbeltDriver {
                         workdir.display()
                     )));
                 }
-                let host_env: BTreeMap<String, String> = std::env::vars().collect();
+                session
+                    .policy
+                    .check_read(&workdir)
+                    .map_err(|(kind, hint)| {
+                        SandboxError::denied(kind, workdir.display().to_string(), hint)
+                    })?;
+                let host_env: BTreeMap<String, String> = std::env::vars_os()
+                    .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+                    .collect();
                 let mut filtered = policy_env(&session.policy, &spec.env, &host_env);
                 for (key, value) in &session.extra_env {
                     filtered.insert(key.clone(), value.clone());
@@ -312,9 +334,12 @@ impl SandboxDriver for SeatbeltDriver {
         domains: &[String],
     ) -> Result<(), SandboxError> {
         self.session(handle, |session| {
-            if let Some(proxy) = &session.proxy {
-                proxy.set_session_domains(domains);
-            }
+            let Some(proxy) = &session.proxy else {
+                return Err(SandboxError::execution(
+                    "seatbelt session was not started with an allowlist proxy",
+                ));
+            };
+            proxy.set_session_domains(domains);
             Ok(())
         })
     }
@@ -328,24 +353,28 @@ impl SandboxDriver for SeatbeltDriver {
             guard.remove(&handle.session_id)
         };
         if let Some(session) = session {
-            if let Some(proxy) = &session.proxy {
-                proxy.shutdown();
-                if let Some(dir) = proxy.ca_pem_path().parent() {
-                    let _ = std::fs::remove_dir_all(dir);
-                }
-            }
-            if let Ok(mut pids) = session.tracked_pids.lock() {
-                for pid in pids.drain(..) {
-                    #[cfg(unix)]
-                    unsafe {
-                        libc::kill(-(pid as i32), libc::SIGKILL);
-                    }
-                }
-            }
-            let _ = std::fs::remove_dir_all(&session.dir);
+            cleanup_seatbelt_session(session);
         }
         Ok(())
     }
+}
+
+fn cleanup_seatbelt_session(session: SeatbeltSession) {
+    if let Some(proxy) = &session.proxy {
+        proxy.shutdown();
+        if let Some(dir) = proxy.ca_pem_path().parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+    if let Ok(mut pids) = session.tracked_pids.lock() {
+        for pid in pids.drain(..) {
+            #[cfg(unix)]
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&session.dir);
 }
 
 fn policy_env(
@@ -465,6 +494,7 @@ pub fn build_seatbelt_profile_with_read_paths(
         "/dev",
         "/private/dev",
         "/opt/homebrew",
+        "/usr/local",
     ] {
         out.push_str(&format!(" (subpath \"{dir}\")"));
     }

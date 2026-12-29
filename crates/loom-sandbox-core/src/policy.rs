@@ -116,16 +116,9 @@ impl EnvPolicy {
     /// Returns `true` when `key` must never be exposed to a sandbox process.
     pub fn is_denied(&self, key: &str) -> bool {
         let upper = key.to_ascii_uppercase();
-        self.deny_patterns.iter().any(|pattern| {
-            let pattern = pattern.to_ascii_uppercase();
-            if let Some(prefix) = pattern.strip_suffix('*') {
-                upper.starts_with(prefix)
-            } else if let Some(suffix) = pattern.strip_prefix('*') {
-                upper.ends_with(suffix)
-            } else {
-                upper == pattern
-            }
-        })
+        self.deny_patterns
+            .iter()
+            .any(|pattern| glob_match_upper(&pattern.to_ascii_uppercase(), &upper))
     }
 
     /// Filter host environment down to the minimal allowlist, stripping any
@@ -149,7 +142,14 @@ impl EnvPolicy {
             }
         }
         for (key, value) in extra {
-            if !self.is_denied(key) {
+            if self.is_denied(key) {
+                continue;
+            }
+            if self
+                .allow_vars
+                .iter()
+                .any(|allowed| allowed == key || allowed == "*")
+            {
                 out.insert(key.clone(), value.clone());
             }
         }
@@ -157,9 +157,38 @@ impl EnvPolicy {
     }
 }
 
+fn glob_match_upper(pattern: &str, value: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let value: Vec<char> = value.chars().collect();
+    let (mut p, mut v) = (0usize, 0usize);
+    let mut star: Option<usize> = None;
+    let mut matched = 0usize;
+    while v < value.len() {
+        if p < pattern.len() && pattern[p] == value[v] {
+            p += 1;
+            v += 1;
+        } else if p < pattern.len() && pattern[p] == '*' {
+            star = Some(p);
+            p += 1;
+            matched = v;
+        } else if let Some(star_pos) = star {
+            p = star_pos + 1;
+            matched += 1;
+            v = matched;
+        } else {
+            return false;
+        }
+    }
+    while p < pattern.len() && pattern[p] == '*' {
+        p += 1;
+    }
+    p == pattern.len()
+}
+
 /// Credential binding source that the host proxy loads into memory; the
 /// sandbox only sees the placeholder token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CredentialBinding {
     pub env_var: String,
     pub placeholder: String,
@@ -185,6 +214,9 @@ pub fn default_deny_env_patterns() -> Vec<String> {
         "PASSWORD".into(),
         "CREDENTIALS".into(),
         "SSH_AUTH_SOCK".into(),
+        "*_KEY".into(),
+        "*_AUTH".into(),
+        "*_COOKIE".into(),
     ]
 }
 
@@ -444,11 +476,26 @@ pub fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
+fn path_case_insensitive() -> bool {
+    cfg!(any(target_os = "macos", target_os = "windows"))
+}
+
 /// Returns `true` when `path` equals `root` or lies beneath it.
 pub fn prefix_contains(root: &Path, path: &Path) -> bool {
     let root = normalize_lexical(root);
     let path = normalize_lexical(path);
-    path.starts_with(&root)
+    if !path_case_insensitive() {
+        return path.starts_with(&root);
+    }
+    let root_parts: Vec<String> = root
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+        .collect();
+    let path_parts: Vec<String> = path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+        .collect();
+    path_parts.len() >= root_parts.len() && path_parts[..root_parts.len()] == root_parts
 }
 
 /// Match `path` against denial entries; entries may end with `*` to match a
@@ -456,13 +503,45 @@ pub fn prefix_contains(root: &Path, path: &Path) -> bool {
 pub fn path_matches_any(path: &Path, denied: &[PathBuf]) -> bool {
     let path = normalize_lexical(path);
     let path_str = path.to_string_lossy().replace('\\', "/");
+    let path_cmp = if path_case_insensitive() {
+        path_str.to_lowercase()
+    } else {
+        path_str
+    };
     for entry in denied {
         let raw = entry.to_string_lossy().replace('\\', "/");
         if let Some(prefix) = raw.strip_suffix('*') {
             let prefix_path = normalize_lexical(Path::new(prefix));
-            let prefix_str = prefix_path.to_string_lossy().replace('\\', "/");
-            if path_str.starts_with(&prefix_str) {
+            let prefix_cmp = if path_case_insensitive() {
+                prefix_path.to_string_lossy().to_lowercase()
+            } else {
+                prefix_path.to_string_lossy().into_owned()
+            };
+            if path_cmp.starts_with(&prefix_cmp) {
                 return true;
+            }
+            if let (Some(parent), Some(name_prefix)) =
+                (prefix_path.parent(), prefix_path.file_name())
+                && name_prefix.to_string_lossy().starts_with('.')
+            {
+                let parent_cmp = if path_case_insensitive() {
+                    parent.to_string_lossy().to_lowercase()
+                } else {
+                    parent.to_string_lossy().into_owned()
+                };
+                let name_prefix_cmp = if path_case_insensitive() {
+                    name_prefix.to_string_lossy().to_lowercase()
+                } else {
+                    name_prefix.to_string_lossy().into_owned()
+                };
+                if let Some(relative) = path_cmp.strip_prefix(&parent_cmp)
+                    && (relative.is_empty() || relative.starts_with(['/', '\\']))
+                    && relative
+                        .split(['/', '\\'])
+                        .any(|part| !part.is_empty() && part.starts_with(&name_prefix_cmp))
+                {
+                    return true;
+                }
             }
         } else if prefix_contains(entry, &path) {
             return true;
@@ -476,26 +555,42 @@ pub fn redact_secrets(text: &str) -> String {
     use std::sync::OnceLock;
 
     static SECRET_RE: OnceLock<regex::Regex> = OnceLock::new();
+    static URL_USERINFO_RE: OnceLock<regex::Regex> = OnceLock::new();
+    static BEARER_RE: OnceLock<regex::Regex> = OnceLock::new();
     let re = SECRET_RE.get_or_init(|| {
         regex::Regex::new(
-            r#"(?i)\b([a-z0-9_-]*(?:api[_-]?key|token|secret|password|passwd|authorization|credentials?))\b(\s*["']?\s*[:=]\s*["']?)(?:(bearer|basic)\s+)?([^\s"',&}]+)"#,
+            r#"(?i)\b([a-z0-9_-]*(?:api[_-]?key|access[_-]?key|private[_-]?key|token|secret|password|passwd|passphrase|authorization|cookie|credentials?)[a-z0-9_-]*)\b(\s*["']?\s*[:=]\s*)(?:(bearer|basic)\s+)?((?:"[^"]*"|'[^']*'|[^\s"',&}]+))"#,
         )
         .expect("secret redaction regex")
     });
-    re.replace_all(text, |caps: &regex::Captures<'_>| {
+    let url_re = URL_USERINFO_RE.get_or_init(|| {
+        regex::Regex::new(r#"(?i)([a-z][a-z0-9+.-]*://)([^/\s:@]+):([^@\s/]+)@"#)
+            .expect("url userinfo regex")
+    });
+    let bearer_re = BEARER_RE.get_or_init(|| {
+        regex::Regex::new(r#"(?i)\b((?:bearer|basic)\s+)([a-z0-9._~+/=-]{8,})"#)
+            .expect("bearer regex")
+    });
+    let redacted = re.replace_all(text, |caps: &regex::Captures<'_>| {
         let scheme = caps
             .get(3)
             .map(|m| format!("{} ", m.as_str()))
             .unwrap_or_default();
         format!("{}{}{}[REDACTED]", &caps[1], &caps[2], scheme)
-    })
-    .into_owned()
+    });
+    let redacted = url_re.replace_all(&redacted, "${1}[REDACTED]@");
+    bearer_re
+        .replace_all(&redacted, "${1}[REDACTED]")
+        .into_owned()
 }
 
 /// Resolve the effective timeout for an execution, applying the session's
 /// default and maximum ceilings.
 pub fn effective_timeout(limits: &ResourceLimits, requested: Option<Duration>) -> Option<Duration> {
     let mut timeout = requested.or(limits.default_timeout);
+    if timeout.is_none() {
+        timeout = limits.max_timeout;
+    }
     if let (Some(current), Some(max)) = (timeout, limits.max_timeout)
         && current > max
     {
@@ -570,6 +665,15 @@ mod tests {
         let json = redact_secrets(r#"{"access_token":"tok-123"}"#);
         assert!(!json.contains("tok-123"), "{json}");
         assert!(json.contains("[REDACTED]"), "{json}");
+
+        let aws = redact_secrets("AWS_SECRET_ACCESS_KEY=aws-secret-value");
+        assert!(!aws.contains("aws-secret-value"), "{aws}");
+        let quoted = redact_secrets(r#"password="my secret value""#);
+        assert!(!quoted.contains("secret value"), "{quoted}");
+        let url = redact_secrets("https://user:hunter2@example.com/x");
+        assert!(!url.contains("hunter2"), "{url}");
+        let cookie = redact_secrets("Cookie: session=abc123");
+        assert!(!cookie.contains("abc123"), "{cookie}");
     }
 
     #[test]
@@ -612,6 +716,31 @@ mod tests {
             Some(Duration::from_secs(10))
         );
         limits.default_timeout = None;
-        assert_eq!(effective_timeout(&limits, None), None);
+        assert_eq!(
+            effective_timeout(&limits, None),
+            Some(Duration::from_secs(10))
+        );
+    }
+
+    #[test]
+    fn nested_env_files_are_write_denied() {
+        let policy = SandboxPolicy::workspace_default("/tmp/demo");
+        assert!(policy.is_write_denied(Path::new("/tmp/demo/sub/.env")));
+        assert!(policy.is_write_denied(Path::new("/tmp/demo/pkg/.env.local")));
+    }
+
+    #[test]
+    fn env_policy_supports_internal_wildcards_and_filters_extra() {
+        let mut policy = EnvPolicy::default();
+        policy.allow_vars.push("*".into());
+        policy.deny_patterns.push("*_PASS*".into());
+        assert!(policy.is_denied("DB_PASS_VALUE"));
+        let extra = BTreeMap::from([
+            ("SAFE".to_string(), "ok".to_string()),
+            ("AWS_SECRET_ACCESS_KEY".to_string(), "secret".to_string()),
+        ]);
+        let filtered = policy.filter_env(&BTreeMap::new(), &extra);
+        assert!(filtered.contains_key("SAFE"));
+        assert!(!filtered.contains_key("AWS_SECRET_ACCESS_KEY"));
     }
 }

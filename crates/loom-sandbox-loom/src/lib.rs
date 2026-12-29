@@ -32,7 +32,25 @@ pub use stats::SandboxStats;
 pub use task::{SandboxTaskBackend, SandboxTaskPayload};
 pub use ui::{sandbox_footer_descriptor, sandbox_status_text, sandbox_ui_descriptors_provider};
 
+use async_trait::async_trait;
+use loom_core::CancellationToken;
 use loom_sandbox_core::SandboxPolicy;
+use loom_tools::shell::{ShellBackend, ShellExecOutput, ShellExecRequest, ShellOutputSink};
+
+#[derive(Debug, Default)]
+struct FailClosedShellBackend;
+
+#[async_trait]
+impl ShellBackend for FailClosedShellBackend {
+    async fn exec(
+        &self,
+        _request: ShellExecRequest,
+        _cancel: CancellationToken,
+        _on_output: ShellOutputSink<'_>,
+    ) -> Result<ShellExecOutput, String> {
+        Err("sandbox shell backend unavailable: use SandboxSession::base_tools_config or attach a SandboxShellBackend".into())
+    }
+}
 
 /// Build a complete set of sandboxed base-tool backends for one session.
 pub fn sandbox_base_tools_config(
@@ -52,4 +70,5 @@ pub fn sandbox_base_tools_config(
                 .with_stats(stats)
                 .with_audit(audit),
         ))
+        .with_shell_backend(std::sync::Arc::new(FailClosedShellBackend))
 }

@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use futures::future::BoxFuture;
 use loom_core::{CancellationToken, ErrorKind, LoomError};
@@ -69,9 +70,27 @@ impl RunningTask for SandboxRunningTask {
 
     fn stop(&self) -> BoxFuture<'static, Result<(), LoomError>> {
         let cancel = self.cancel.clone();
+        let state = Arc::clone(&self.state);
         Box::pin(async move {
             cancel.cancel();
-            Ok(())
+            let wait = async {
+                loop {
+                    let notified = state.notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if state.outcome().is_some() {
+                        return;
+                    }
+                    notified.await;
+                }
+            };
+            match tokio::time::timeout(Duration::from_secs(10), wait).await {
+                Ok(()) => Ok(()),
+                Err(_) => Err(LoomError::new(
+                    ErrorKind::ToolUnavailable,
+                    "sandboxed task did not stop after cancellation",
+                )),
+            }
         })
     }
 

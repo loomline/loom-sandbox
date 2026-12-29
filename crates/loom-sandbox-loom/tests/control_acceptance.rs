@@ -393,3 +393,140 @@ async fn mode_switch_propagates_to_shared_backends_and_footer() {
     );
     session.destroy().await.unwrap();
 }
+
+#[tokio::test]
+async fn shared_overlay_tracks_mode_switch_and_preserves_base_restrictions() {
+    use loom_runtime::PermissionOverlay;
+    use loom_sandbox_core::DenyKind;
+
+    let ws = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let driver: Arc<dyn SandboxDriver> = Arc::new(MockDriver::new());
+    let session = SandboxSession::start(
+        driver,
+        SandboxPolicy::workspace_default(ws.path()),
+        state.path(),
+        "overlay-shared",
+    )
+    .await
+    .unwrap();
+    let overlay = session.permission_overlay();
+    let safe = request("bash", serde_json::json!({"command": "ls"}));
+    let ask = PermissionDecision::Ask {
+        reason: "tool `bash` requires approval".into(),
+    };
+    assert_eq!(
+        overlay.overlay(&safe, ask.clone(), false),
+        PermissionDecision::Allow
+    );
+
+    let dangerous_base = PermissionDecision::Ask {
+        reason: "dangerous command: raw disk write with dd".into(),
+    };
+    assert!(matches!(
+        overlay.overlay(&safe, dangerous_base.clone(), false),
+        PermissionDecision::Ask { .. }
+    ));
+
+    let hard_deny = PermissionDecision::Deny {
+        reason: "user rule".into(),
+    };
+    let escalate = request(
+        "bash",
+        serde_json::json!({"command": "echo hi", "escalate": true, "workdir": "/tmp"}),
+    );
+    assert_eq!(
+        overlay.overlay(&escalate, hard_deny.clone(), false),
+        hard_deny
+    );
+    match overlay.overlay(&escalate, ask.clone(), false) {
+        PermissionDecision::Ask { reason } => {
+            assert!(reason.contains("UNSANDBOXED"), "{reason}");
+            assert!(reason.contains("echo hi"), "{reason}");
+            assert!(reason.contains("/tmp"), "{reason}");
+        }
+        other => panic!("expected escalation ask, got {other:?}"),
+    }
+
+    session
+        .control()
+        .execute("mode ro --confirm")
+        .await
+        .unwrap();
+    assert!(matches!(
+        overlay.overlay(&safe, ask, false),
+        PermissionDecision::Ask { .. }
+    ));
+    let records = session.audit().read_all().unwrap();
+    assert!(
+        records.iter().any(|r| r.kind == Some(DenyKind::Escalation)),
+        "{records:?}"
+    );
+    session.destroy().await.unwrap();
+}
+
+#[tokio::test]
+async fn mode_switch_restores_default_denies_and_network_allowlist() {
+    let ws = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let driver = Arc::new(MockDriver::new());
+    let session = SandboxSession::start(
+        driver.clone(),
+        SandboxPolicy::danger_full_access(ws.path()),
+        state.path(),
+        "mode-normalize",
+    )
+    .await
+    .unwrap();
+    session
+        .control()
+        .execute("mode ws --confirm")
+        .await
+        .unwrap();
+    let config = session.base_tools_config();
+    let file_backend = config.file_backend.clone().unwrap();
+    let err = file_backend
+        .write_atomic(
+            &ws.path().join(".git/HEAD"),
+            b"x",
+            loom_tools::fs::FsWriteOptions::new(ws.path(), ".git/HEAD"),
+            loom_core::CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("[sandbox-denied:write]"), "{err:?}");
+
+    session
+        .control()
+        .execute("net allow example.com")
+        .await
+        .unwrap();
+    assert_eq!(
+        driver.network_allowlist("mode-normalize"),
+        vec!["example.com".to_string()]
+    );
+    session
+        .control()
+        .execute("mode ro --confirm")
+        .await
+        .unwrap();
+    assert_eq!(
+        driver.network_allowlist("mode-normalize"),
+        vec!["example.com".to_string()]
+    );
+    session
+        .control()
+        .execute("mode off --confirm")
+        .await
+        .unwrap();
+    let err = file_backend
+        .write_atomic(
+            &ws.path().join(".git/HEAD"),
+            b"x",
+            loom_tools::fs::FsWriteOptions::new(ws.path(), ".git/HEAD").with_create_parents(true),
+            loom_core::CancellationToken::new(),
+        )
+        .await;
+    assert!(err.is_ok(), "{err:?}");
+    session.destroy().await.unwrap();
+}

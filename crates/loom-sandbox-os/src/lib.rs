@@ -21,6 +21,45 @@ impl NativeOsDriver {
     pub fn new() -> Self {
         Self::default()
     }
+
+    pub fn with_state_dir(mut self, state_dir: impl Into<std::path::PathBuf>) -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            self.seatbelt = self.seatbelt.with_state_dir(state_dir);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = state_dir;
+        }
+        self
+    }
+
+    pub fn with_interactive(mut self, interactive: bool) -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            self.seatbelt = self.seatbelt.with_interactive(interactive);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = interactive;
+        }
+        self
+    }
+
+    pub fn with_approval_broker(
+        mut self,
+        broker: std::sync::Arc<dyn loom_sandbox_proxy::NetworkApprovalBroker>,
+    ) -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            self.seatbelt = self.seatbelt.with_approval_broker(broker);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = broker;
+        }
+        self
+    }
 }
 
 #[async_trait::async_trait]
@@ -101,6 +140,31 @@ impl loom_sandbox_core::SandboxDriver for NativeOsDriver {
             let _ = (handle, spec, cancel, on_output);
             Err(loom_sandbox_core::SandboxError::Unavailable(
                 "native OS sandbox is not supported on this platform".into(),
+            ))
+        }
+    }
+
+    async fn set_network_allowlist(
+        &self,
+        handle: &loom_sandbox_core::SandboxHandle,
+        domains: &[String],
+    ) -> Result<(), loom_sandbox_core::SandboxError> {
+        #[cfg(target_os = "macos")]
+        {
+            self.seatbelt.set_network_allowlist(handle, domains).await
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = (handle, domains);
+            Err(loom_sandbox_core::SandboxError::Unavailable(
+                "bwrap driver does not support network allowlist updates".into(),
+            ))
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = (handle, domains);
+            Err(loom_sandbox_core::SandboxError::Unavailable(
+                "native OS driver does not support network allowlist updates".into(),
             ))
         }
     }

@@ -153,7 +153,10 @@ pub trait SandboxDriver: Send + Sync {
 
     /// Probe whether this driver can run on the current host.
     async fn probe(&self) -> Result<(), SandboxError> {
-        Ok(())
+        Err(SandboxError::Unavailable(format!(
+            "driver {} does not implement probe; failing closed",
+            self.name()
+        )))
     }
 
     /// Prepare all per-session resources (profile, temp dirs, proxy, container).
@@ -282,7 +285,10 @@ pub trait SandboxDriver: Send + Sync {
         _handle: &SandboxHandle,
         _domains: &[String],
     ) -> Result<(), SandboxError> {
-        Ok(())
+        Err(SandboxError::Unavailable(format!(
+            "driver {} does not support network allowlist updates",
+            self.name()
+        )))
     }
 
     /// Destroy per-session resources. Safe to call multiple times.

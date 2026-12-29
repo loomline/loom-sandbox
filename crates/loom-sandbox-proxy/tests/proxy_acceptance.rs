@@ -607,7 +607,22 @@ async fn binary_bodies_survive_credential_injection_and_redaction() {
         .position(|w| w == b"\r\n\r\n")
         .map(|p| p + 4)
         .unwrap();
+    let head = String::from_utf8_lossy(&response[..body_start]);
+    let declared = head
+        .lines()
+        .find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .expect("response must keep Content-Length");
     let body = &response[body_start..];
+    assert_eq!(
+        declared,
+        body.len(),
+        "Content-Length must match redacted body"
+    );
     assert!(body.starts_with(b"\xff\x00BIN "), "{body:?}");
     assert!(body.ends_with(b" \xfe"), "{body:?}");
     assert!(!body.windows(17).any(|w| w == b"real-secret-value"));
@@ -616,4 +631,115 @@ async fn binary_bodies_survive_credential_injection_and_redaction() {
     assert!(upstream.windows(4).any(|w| w == b"\xff\x00to"));
     assert!(upstream.ends_with(b"\xfe"));
     proxy.shutdown();
+}
+
+#[tokio::test]
+async fn session_wildcards_and_reserved_proxy_env_are_enforced() {
+    let dir = tempfile::tempdir().unwrap();
+    let (upstream_port, _seen) = start_http_echo_server().await;
+
+    let mut config = base_config(
+        dir.path(),
+        "wildcard",
+        NetworkPolicy::Allowlist {
+            domains: Vec::new(),
+            dynamic_approval: false,
+        },
+    );
+    config.credentials = CredentialStore::from_active(vec![ActiveCredential {
+        env_var: "HTTPS_PROXY".into(),
+        placeholder: "placeholder".into(),
+        real_value: "real".into(),
+        allowed_hosts: vec!["localhost".into()],
+    }]);
+    let proxy = start(config).await;
+    proxy.allow_session_domain("*.localhost");
+    let target = format!("localhost:{upstream_port}");
+    let response = http_via_proxy(proxy.port(), &target, "", "hi").await;
+    assert!(response.contains("200 OK"), "{response}");
+
+    let env = proxy.env_overrides();
+    assert_eq!(
+        env.get("HTTPS_PROXY").map(String::as_str),
+        Some(proxy.proxy_url().as_str())
+    );
+    proxy.shutdown();
+}
+
+#[tokio::test]
+async fn proxy_drop_preserves_unrelated_state_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("shared-state");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(state.join("keep.txt"), b"keep").unwrap();
+    let config = base_config(dir.path(), "drop-safe", NetworkPolicy::Deny);
+    let mut config = config;
+    config.state_dir = state.clone();
+    let proxy = start(config).await;
+    drop(proxy);
+    assert_eq!(std::fs::read(state.join("keep.txt")).unwrap(), b"keep");
+}
+
+#[tokio::test]
+async fn host_header_is_pinned_and_transfer_encoding_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let (upstream_port, seen) = start_http_echo_server().await;
+    let target = format!("127.0.0.1:{upstream_port}");
+    let proxy = start(base_config(
+        dir.path(),
+        "hostpin",
+        NetworkPolicy::Allowlist {
+            domains: vec!["127.0.0.1".into()],
+            dynamic_approval: false,
+        },
+    ))
+    .await;
+
+    let mut stream = TcpStream::connect(("127.0.0.1", proxy.port()))
+        .await
+        .unwrap();
+    let request = format!("GET http://{target}/ HTTP/1.1\r\nHost: evil.example\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response)).await;
+    assert!(String::from_utf8_lossy(&response).contains("200 OK"));
+    let upstream = seen.lock().await.join("\n");
+    assert!(!upstream.contains("Host: evil.example"), "{upstream}");
+    assert!(upstream.contains(&format!("Host: {target}")), "{upstream}");
+
+    let mut stream = TcpStream::connect(("127.0.0.1", proxy.port()))
+        .await
+        .unwrap();
+    let smuggle = format!(
+        "POST http://{target}/ HTTP/1.1\r\nHost: {target}\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n0\r\n\r\n"
+    );
+    stream.write_all(smuggle.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response)).await;
+    assert!(
+        String::from_utf8_lossy(&response).contains("400 Bad Request"),
+        "{}",
+        String::from_utf8_lossy(&response)
+    );
+    proxy.shutdown();
+}
+
+#[tokio::test]
+async fn redaction_prefers_longer_secret_values() {
+    let store = CredentialStore::from_active(vec![
+        ActiveCredential {
+            env_var: "SHORT".into(),
+            placeholder: "p1".into(),
+            real_value: "abc".into(),
+            allowed_hosts: vec!["localhost".into()],
+        },
+        ActiveCredential {
+            env_var: "LONG".into(),
+            placeholder: "p2".into(),
+            real_value: "abcdef".into(),
+            allowed_hosts: vec!["localhost".into()],
+        },
+    ]);
+    let redacted = store.redact("value=abcdef");
+    assert_eq!(redacted, "value=[REDACTED]");
 }

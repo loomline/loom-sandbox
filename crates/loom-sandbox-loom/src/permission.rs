@@ -1,8 +1,14 @@
 //! Sandbox-aware permission overlay and unsandboxed escalation guards.
 
+use std::sync::Arc;
+
 use loom_core::{PermissionDecision, PermissionRequest};
 use loom_runtime::PermissionOverlay;
-use loom_sandbox_core::{NetworkPolicy, SandboxMode, SandboxPolicy, normalize_lexical};
+use loom_sandbox_core::{
+    AuditLog, AuditRecord, DenyKind, NetworkPolicy, SandboxMode, SandboxPolicy, normalize_lexical,
+};
+
+use crate::path_policy::{SandboxPathPolicy, SharedPolicy};
 
 /// Marker argument value indicating an explicit unsandboxed escalation request.
 pub const ESCALATION_ARG: &str = "escalate";
@@ -55,9 +61,19 @@ fn is_dangerous_bash(request: &PermissionRequest) -> bool {
         || (lower.contains("curl") && lower.contains("| bash"))
 }
 
+fn base_reason_is_restriction(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    lower.starts_with("dangerous command")
+        || lower.starts_with("protected path")
+        || lower.starts_with("target path")
+        || lower.starts_with("path `")
+        || lower.starts_with("working directory")
+}
+
 fn targets_protected_path(policy: &SandboxPolicy, request: &PermissionRequest) -> bool {
     let write_tool = matches!(request.tool_name.as_str(), "write" | "edit");
     let read_tool = matches!(request.tool_name.as_str(), "read" | "glob" | "grep");
+    let path_policy = SandboxPathPolicy::new(policy.clone());
     for key in ["path", "file_path", "filePath"] {
         if let Some(path) = request.arguments.get(key).and_then(|v| v.as_str()) {
             let candidate = if std::path::Path::new(path).is_absolute() {
@@ -67,6 +83,12 @@ fn targets_protected_path(policy: &SandboxPolicy, request: &PermissionRequest) -
             };
             let normalized = normalize_lexical(&candidate);
             if policy.is_write_denied(&normalized) || policy.is_read_denied(&normalized) {
+                return true;
+            }
+            if write_tool && path_policy.check_write(&candidate).is_err() {
+                return true;
+            }
+            if read_tool && path_policy.check_read(&candidate).is_err() {
                 return true;
             }
             if write_tool && !policy.write_scope_contains(&normalized) {
@@ -88,6 +110,9 @@ fn targets_protected_path(policy: &SandboxPolicy, request: &PermissionRequest) -
             if policy.is_read_denied(&normalized) || !policy.read_scope_contains(&normalized) {
                 return true;
             }
+            if path_policy.check_read(&candidate).is_err() {
+                return true;
+            }
         }
     }
     false
@@ -102,15 +127,21 @@ fn targets_protected_path(policy: &SandboxPolicy, request: &PermissionRequest) -
 /// decision unchanged.
 #[derive(Debug, Clone)]
 pub struct SandboxPermissionOverlay {
-    policy: SandboxPolicy,
+    policy: SharedPolicy,
     strict: bool,
+    audit: Option<Arc<AuditLog>>,
 }
 
 impl SandboxPermissionOverlay {
     pub fn new(policy: SandboxPolicy) -> Self {
+        Self::with_shared_policy(SharedPolicy::new(policy))
+    }
+
+    pub fn with_shared_policy(policy: SharedPolicy) -> Self {
         Self {
             policy,
             strict: false,
+            audit: None,
         }
     }
 
@@ -121,18 +152,23 @@ impl SandboxPermissionOverlay {
         self
     }
 
+    pub fn with_audit(mut self, audit: Arc<AuditLog>) -> Self {
+        self.audit = Some(audit);
+        self
+    }
+
     pub fn is_strict(&self) -> bool {
         self.strict
     }
 
-    pub fn policy(&self) -> &SandboxPolicy {
-        &self.policy
+    pub fn policy(&self) -> SandboxPolicy {
+        self.policy.snapshot()
     }
 
-    fn auto_allow_eligible(&self) -> bool {
+    fn auto_allow_eligible(&self, policy: &SandboxPolicy) -> bool {
         !self.strict
-            && self.policy.mode == SandboxMode::WorkspaceWrite
-            && !matches!(self.policy.network, NetworkPolicy::Allow)
+            && policy.mode == SandboxMode::WorkspaceWrite
+            && !matches!(policy.network, NetworkPolicy::Allow)
     }
 }
 
@@ -143,12 +179,37 @@ impl PermissionOverlay for SandboxPermissionOverlay {
         base: PermissionDecision,
         base_has_matching_rule: bool,
     ) -> PermissionDecision {
+        match &base {
+            PermissionDecision::Deny { .. }
+            | PermissionDecision::UserRejected { .. }
+            | PermissionDecision::TimedOut { .. } => return base,
+            _ => {}
+        }
         if is_escalation_request(request) {
-            return PermissionDecision::Ask {
-                reason: format!(
-                    "{UNSANDBOXED_REASON_PREFIX} escalation: command will run on the host outside the sandbox; single approval only"
-                ),
-            };
+            let command = request
+                .arguments
+                .get("command")
+                .and_then(|value| value.as_str())
+                .unwrap_or("<unknown>");
+            let workdir = request
+                .arguments
+                .get("workdir")
+                .or_else(|| request.arguments.get("cwd"))
+                .and_then(|value| value.as_str())
+                .unwrap_or("<workspace>");
+            let reason = format!(
+                "{UNSANDBOXED_REASON_PREFIX} escalation: tool `{}` will run on the host outside the sandbox; command: {command}; workdir: {workdir}; single approval only",
+                request.tool_name
+            );
+            if let Some(audit) = &self.audit {
+                let _ = audit.append(
+                    AuditRecord::now(audit.session_id(), "escalation_requested")
+                        .with_kind(DenyKind::Escalation)
+                        .with_target(request.tool_name.clone())
+                        .with_detail(reason.clone()),
+                );
+            }
+            return PermissionDecision::Ask { reason };
         }
         if base_has_matching_rule {
             return base;
@@ -159,7 +220,11 @@ impl PermissionOverlay for SandboxPermissionOverlay {
             | PermissionDecision::UserRejected { .. }
             | PermissionDecision::TimedOut { .. } => base,
             PermissionDecision::Ask { reason } => {
-                if !self.auto_allow_eligible() {
+                let policy = self.policy.snapshot();
+                if !self.auto_allow_eligible(&policy) {
+                    return PermissionDecision::Ask { reason };
+                }
+                if base_reason_is_restriction(&reason) {
                     return PermissionDecision::Ask { reason };
                 }
                 let safe_tool = matches!(
@@ -168,18 +233,17 @@ impl PermissionOverlay for SandboxPermissionOverlay {
                 );
                 if !safe_tool
                     || is_dangerous_bash(request)
-                    || targets_protected_path(&self.policy, request)
+                    || targets_protected_path(&policy, request)
                 {
                     return PermissionDecision::Ask { reason };
                 }
-                // Keep explicit reads of sensitive host paths behind approval.
                 if request.tool_name == "read"
                     && request
                         .arguments
                         .get("path")
                         .or_else(|| request.arguments.get("file_path"))
                         .and_then(|v| v.as_str())
-                        .is_some_and(|p| self.policy.is_read_denied(std::path::Path::new(p)))
+                        .is_some_and(|p| policy.is_read_denied(std::path::Path::new(p)))
                 {
                     return PermissionDecision::Ask { reason };
                 }

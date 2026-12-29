@@ -149,6 +149,9 @@ impl SandboxPathPolicy {
 
     /// Check read access against policy, returning a structured denial.
     pub fn check_read(&self, path: &Path) -> Result<PathBuf, (DenyKind, PathBuf, String)> {
+        if self.policy.mode == loom_sandbox_core::SandboxMode::DangerFullAccess {
+            return Ok(self.prepare(path));
+        }
         let raw = self.raw_lexical(path);
         if self.policy.is_read_denied(&raw) {
             let hint = format!("path {} is on the sandbox deny-read list", raw.display());
@@ -163,6 +166,9 @@ impl SandboxPathPolicy {
 
     /// Check write access against policy, returning a structured denial.
     pub fn check_write(&self, path: &Path) -> Result<PathBuf, (DenyKind, PathBuf, String)> {
+        if self.policy.mode == loom_sandbox_core::SandboxMode::DangerFullAccess {
+            return Ok(self.prepare(path));
+        }
         let raw = self.raw_lexical(path);
         if self.policy.is_write_denied(&raw) || self.policy.is_read_denied(&raw) {
             let hint = format!("path {} is on the sandbox deny-write list", raw.display());

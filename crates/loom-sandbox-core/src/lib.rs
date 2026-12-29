@@ -8,7 +8,7 @@ pub mod mock;
 pub mod orphan;
 pub mod policy;
 
-pub use audit::{AuditLog, AuditRecord};
+pub use audit::{AuditLog, AuditRecord, safe_session_component};
 pub use driver::{
     ApplyFilter, ExecEvent, ExecOutcome, ExecSpec, FsMetadata, SandboxDriver, SandboxHandle,
     SearchMatch, SearchQuery, TaskHandle, TaskOutcome, TaskSpec,

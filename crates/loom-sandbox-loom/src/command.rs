@@ -94,11 +94,11 @@ impl SandboxControl {
     }
 
     pub async fn execute(&self, args: &str) -> Result<String, LoomError> {
-        let (args, explicit_confirm) = match args.trim().strip_suffix("--confirm") {
-            Some(rest) => (rest.trim(), true),
-            None => (args.trim(), false),
-        };
-        let tokens: Vec<&str> = args.split_whitespace().collect();
+        let mut tokens: Vec<&str> = args.split_whitespace().collect();
+        let explicit_confirm = tokens.last().copied() == Some("--confirm");
+        if explicit_confirm {
+            tokens.pop();
+        }
         match tokens.as_slice() {
             [] | ["status"] => Ok(self.status_text()),
             ["mode", mode] => self.set_mode(mode, explicit_confirm).await,
@@ -258,8 +258,7 @@ impl SandboxControl {
             .await?;
         }
         let old_policy = self.policy.snapshot();
-        let mut new_policy = old_policy.clone();
-        new_policy.mode = parsed;
+        let new_policy = normalize_mode_policy(&old_policy, parsed);
         let existing_handle = self.session_handle();
         if let Some(handle) = existing_handle {
             self.driver
@@ -272,14 +271,39 @@ impl SandboxControl {
                 .await
             {
                 Ok(new_handle) => {
-                    *self.handle.lock().expect("handle lock") = Some(new_handle);
+                    *self.handle.lock().expect("handle lock") = Some(new_handle.clone());
+                    if let Err(err) = self.reapply_domains(&new_handle).await {
+                        let _ = self.driver.destroy(&new_handle).await;
+                        match self
+                            .driver
+                            .prepare_session(&handle.session_id, &old_policy)
+                            .await
+                        {
+                            Ok(restored) => {
+                                *self.handle.lock().expect("handle lock") = Some(restored.clone());
+                                let _ = self.reapply_domains(&restored).await;
+                            }
+                            Err(_) => {
+                                *self.handle.lock().expect("handle lock") = None;
+                            }
+                        }
+                        return Err(err);
+                    }
                 }
                 Err(err) => {
-                    // Best-effort restore of the previous policy session; fail closed.
-                    let _ = self
+                    match self
                         .driver
                         .prepare_session(&handle.session_id, &old_policy)
-                        .await;
+                        .await
+                    {
+                        Ok(restored) => {
+                            *self.handle.lock().expect("handle lock") = Some(restored.clone());
+                            let _ = self.reapply_domains(&restored).await;
+                        }
+                        Err(_) => {
+                            *self.handle.lock().expect("handle lock") = None;
+                        }
+                    }
                     return Err(LoomError::new(ErrorKind::Internal, err.to_string()));
                 }
             }
@@ -296,6 +320,17 @@ impl SandboxControl {
                 .with_detail(detail.clone()),
         );
         Ok(format!("sandbox {}", detail))
+    }
+
+    async fn reapply_domains(&self, handle: &SandboxHandle) -> Result<(), LoomError> {
+        let domains = self.allowed_domains();
+        if domains.is_empty() {
+            return Ok(());
+        }
+        self.driver
+            .set_network_allowlist(handle, &domains)
+            .await
+            .map_err(|err| LoomError::new(ErrorKind::ToolUnavailable, err.to_string()))
     }
 
     fn audit_text(&self) -> Result<String, String> {
@@ -358,6 +393,28 @@ impl SandboxControl {
             .await
             .map_err(|err| LoomError::new(ErrorKind::ToolUnavailable, err.to_string()))
     }
+}
+
+fn normalize_mode_policy(policy: &SandboxPolicy, mode: SandboxMode) -> SandboxPolicy {
+    let mut next = policy.clone();
+    next.mode = mode;
+    if mode == SandboxMode::DangerFullAccess {
+        next.deny_read_paths.clear();
+        next.deny_write_paths.clear();
+    } else {
+        let defaults = SandboxPolicy::workspace_default(&next.workspace_root);
+        for path in defaults.deny_read_paths {
+            if !next.deny_read_paths.contains(&path) {
+                next.deny_read_paths.push(path);
+            }
+        }
+        for path in defaults.deny_write_paths {
+            if !next.deny_write_paths.contains(&path) {
+                next.deny_write_paths.push(path);
+            }
+        }
+    }
+    next
 }
 
 fn invalid(message: &str) -> LoomError {

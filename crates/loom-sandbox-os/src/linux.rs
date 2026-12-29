@@ -56,6 +56,12 @@ impl BubblewrapDriver {
 
 #[cfg(target_os = "linux")]
 fn bwrap_path() -> Option<PathBuf> {
+    for trusted in ["/usr/bin/bwrap", "/bin/bwrap", "/usr/local/bin/bwrap"] {
+        let candidate = PathBuf::from(trusted);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
     if let Some(path) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path) {
             let candidate = dir.join("bwrap");
@@ -64,8 +70,7 @@ fn bwrap_path() -> Option<PathBuf> {
             }
         }
     }
-    let default = PathBuf::from("/usr/bin/bwrap");
-    default.is_file().then_some(default)
+    None
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -140,6 +145,23 @@ impl SandboxDriver for BubblewrapDriver {
             .iter()
             .map(|p| canonicalize_preserving_final(p))
             .collect();
+        let previous = {
+            let mut guard = self
+                .sessions
+                .lock()
+                .map_err(|_| SandboxError::execution("bwrap session lock poisoned"))?;
+            guard.remove(session_id)
+        };
+        if let Some(previous) = previous
+            && let Ok(mut pids) = previous.tracked_pids.lock()
+        {
+            for pid in pids.drain(..) {
+                #[cfg(unix)]
+                unsafe {
+                    libc::kill(-(pid as i32), libc::SIGKILL);
+                }
+            }
+        }
         let mut guard = self
             .sessions
             .lock()
@@ -177,7 +199,15 @@ impl SandboxDriver for BubblewrapDriver {
                     workdir.display()
                 )));
             }
-            let host_env: BTreeMap<String, String> = std::env::vars().collect();
+            session
+                .policy
+                .check_read(&workdir)
+                .map_err(|(kind, hint)| {
+                    SandboxError::denied(kind, workdir.display().to_string(), hint)
+                })?;
+            let host_env: BTreeMap<String, String> = std::env::vars_os()
+                .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+                .collect();
             let mut env = session.policy.env.filter_env(&host_env, &spec.env);
             if !env.contains_key("PATH") {
                 env.insert(
@@ -313,27 +343,35 @@ pub fn build_bwrap_args(policy: &SandboxPolicy) -> Vec<String> {
     let mounted = |path: &Path| mounted_roots.iter().any(|root| prefix_contains(root, path));
 
     // Mask denied read paths with an empty tmpfs (directories) or /dev/null (files).
+    let mut read_masked: Vec<PathBuf> = Vec::new();
     for entry in &policy.deny_read_paths {
         let raw = entry.to_string_lossy();
         if let Some(prefix) = raw.strip_suffix('*') {
             for path in matching_siblings(Path::new(prefix)) {
                 if mounted(&path) {
                     push_read_mask(&mut args, &path);
+                    read_masked.push(path);
                 }
             }
             continue;
         }
         if mounted(entry) && entry.exists() {
             push_read_mask(&mut args, entry);
+            read_masked.push(entry.clone());
         }
     }
+    let already_read_masked = |path: &Path| {
+        read_masked
+            .iter()
+            .any(|masked| prefix_contains(masked, path) || prefix_contains(path, masked))
+    };
 
     // Deny writes by read-only bind mounts on top of the writable workspace.
     for entry in &policy.deny_write_paths {
         let raw = entry.to_string_lossy();
         if let Some(prefix) = raw.strip_suffix('*') {
             for path in matching_siblings(Path::new(prefix)) {
-                if mounted(&path) && path.exists() {
+                if mounted(&path) && path.exists() && !already_read_masked(&path) {
                     args.push("--ro-bind".into());
                     args.push(path.to_string_lossy().into_owned());
                     args.push(path.to_string_lossy().into_owned());
@@ -341,7 +379,7 @@ pub fn build_bwrap_args(policy: &SandboxPolicy) -> Vec<String> {
             }
             continue;
         }
-        if !mounted(entry) {
+        if !mounted(entry) || already_read_masked(entry) {
             continue;
         }
         if entry.exists() {
@@ -480,6 +518,30 @@ mod tests {
         let policy = SandboxPolicy::workspace_default(ws.path()).with_network(NetworkPolicy::Allow);
         let args = build_bwrap_args(&policy);
         assert!(!args.iter().any(|a| a == "--unshare-net"), "{args:?}");
+    }
+
+    #[test]
+    fn read_masked_paths_are_not_rebound_by_write_denies() {
+        let ws = tempfile::tempdir().unwrap();
+        let secret_dir = ws.path().join(".ssh");
+        fs::create_dir_all(&secret_dir).unwrap();
+        let policy = SandboxPolicy::workspace_default(ws.path())
+            .with_deny_read_path(secret_dir.clone())
+            .with_deny_write_path(secret_dir.clone());
+        let args = build_bwrap_args(&policy);
+        let joined = args.join(" ");
+        assert!(
+            joined.contains(&format!("--tmpfs {}", secret_dir.display())),
+            "{joined}"
+        );
+        assert!(
+            !joined.contains(&format!(
+                "--ro-bind {} {}",
+                secret_dir.display(),
+                secret_dir.display()
+            )),
+            "{joined}"
+        );
     }
 
     #[test]

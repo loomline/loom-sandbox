@@ -78,6 +78,115 @@ fn canonicalize_preserving_final(path: &Path) -> PathBuf {
     normalize_lexical(&resolved)
 }
 
+fn resolve_path_for_policy(policy: &SandboxPolicy, path: &Path) -> PathBuf {
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        policy.workspace_root.join(path)
+    };
+    canonicalize_preserving_final(&candidate)
+}
+
+fn path_is_protected(policy: &SandboxPolicy, path: &Path) -> bool {
+    if path.components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::Normal(part) if part == ".git" || part == ".loom"
+        )
+    }) {
+        return true;
+    }
+    policy.is_write_denied(path) || policy.is_read_denied(path)
+}
+
+fn path_contains_git_or_loom(path: &Path) -> bool {
+    path.components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::Normal(part) if part == ".git" || part == ".loom"
+        )
+    })
+}
+
+fn safe_apply_host_path(policy: &SandboxPolicy, relative: &Path) -> Result<PathBuf, SandboxError> {
+    if relative.components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        )
+    }) {
+        return Err(SandboxError::denied(
+            loom_sandbox_core::DenyKind::Write,
+            relative.display().to_string(),
+            "apply path must be relative to the workspace root",
+        ));
+    }
+    let mut current = policy.workspace_root.clone();
+    let components: Vec<_> = relative.components().collect();
+    for component in components.iter().take(components.len().saturating_sub(1)) {
+        let std::path::Component::Normal(part) = component else {
+            return Err(SandboxError::denied(
+                loom_sandbox_core::DenyKind::Write,
+                relative.display().to_string(),
+                "unsupported apply path component",
+            ));
+        };
+        current.push(part);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(SandboxError::denied(
+                    loom_sandbox_core::DenyKind::Write,
+                    current.display().to_string(),
+                    "refusing to apply through symlinked parent directory",
+                ));
+            }
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(SandboxError::execution(format!(
+                    "apply conflict: parent path {} is not a directory",
+                    current.display()
+                )));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(SandboxError::execution(format!(
+                    "inspect apply parent {}: {err}",
+                    current.display()
+                )));
+            }
+        }
+    }
+    let Some(std::path::Component::Normal(name)) = components.last() else {
+        return Err(SandboxError::execution(format!(
+            "invalid apply path {}",
+            relative.display()
+        )));
+    };
+    let final_path = current.join(name);
+    if std::fs::symlink_metadata(&final_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(SandboxError::denied(
+            loom_sandbox_core::DenyKind::Write,
+            final_path.display().to_string(),
+            "refusing to apply over a symlink",
+        ));
+    }
+    Ok(final_path)
+}
+
+#[cfg(unix)]
+fn host_user_spec() -> Option<String> {
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    Some(format!("{uid}:{gid}"))
+}
+
+#[cfg(not(unix))]
+fn host_user_spec() -> Option<String> {
+    None
+}
+
 struct DockerSession {
     container: String,
     policy: SandboxPolicy,
@@ -380,6 +489,39 @@ impl SandboxDriver for DockerDriver {
         session_id: &str,
         policy: &SandboxPolicy,
     ) -> Result<SandboxHandle, SandboxError> {
+        let previous = {
+            let mut guard = self
+                .sessions
+                .lock()
+                .map_err(|_| SandboxError::execution("docker session lock poisoned"))?;
+            guard.remove(session_id)
+        };
+        if let Some(previous) = previous {
+            self.cleanup_session(previous).await;
+        }
+        if policy.mode == SandboxMode::DangerFullAccess {
+            let mut canonical_policy = policy.clone();
+            canonical_policy.workspace_root = canonicalize_with_missing(&policy.workspace_root);
+            let mut guard = self
+                .sessions
+                .lock()
+                .map_err(|_| SandboxError::execution("docker session lock poisoned"))?;
+            guard.insert(
+                session_id.to_string(),
+                DockerSession {
+                    container: String::new(),
+                    policy: canonical_policy,
+                    state_root: PathBuf::new(),
+                    isolated_dir: None,
+                    base_snapshot: BTreeMap::new(),
+                    tracked_pids: Arc::new(Mutex::new(Vec::new())),
+                },
+            );
+            return Ok(SandboxHandle {
+                session_id: session_id.to_string(),
+                driver_name: self.name().to_string(),
+            });
+        }
         self.probe().await?;
         if let NetworkPolicy::Allowlist { .. } = &policy.network {
             return Err(SandboxError::Unavailable(
@@ -480,7 +622,7 @@ impl SandboxDriver for DockerDriver {
         }
         for write_path in &canonical_policy.extra_write_paths {
             if write_path.exists() {
-                let read_only = canonical_policy.mode != SandboxMode::WorkspaceWrite;
+                let read_only = !canonical_policy.mode.allows_writes();
                 push_bind(
                     &mut mounts,
                     write_path,
@@ -576,7 +718,7 @@ impl SandboxDriver for DockerDriver {
             "--security-opt=no-new-privileges".to_string(),
             "--read-only".to_string(),
             "--tmpfs".to_string(),
-            "/tmp:rw,noexec,nosuid,size=64m".to_string(),
+            "/tmp:rw,noexec,nosuid,size=64m,mode=1777".to_string(),
             "--workdir".to_string(),
             CONTAINER_WORKSPACE.to_string(),
         ];
@@ -585,6 +727,9 @@ impl SandboxDriver for DockerDriver {
         }
         if let Some(pids) = canonical_policy.limits.max_pids {
             args.push(format!("--pids-limit={pids}"));
+        }
+        if let Some(user) = host_user_spec() {
+            args.push(format!("--user={user}"));
         }
         if canonical_policy.network.denies_all() {
             args.push("--network=none".to_string());
@@ -632,29 +777,61 @@ impl SandboxDriver for DockerDriver {
         on_output: &mut (dyn FnMut(ExecEvent) + Send),
     ) -> Result<ExecOutcome, SandboxError> {
         let (container, policy, tracked_pids, workdir) = self.session(handle, |session| {
+            if session.policy.mode == SandboxMode::DangerFullAccess {
+                let workdir = if spec.workdir.as_os_str().is_empty() {
+                    session.policy.workspace_root.clone()
+                } else {
+                    resolve_path_for_policy(&session.policy, &spec.workdir)
+                };
+                return Ok((
+                    None,
+                    session.policy.clone(),
+                    Arc::clone(&session.tracked_pids),
+                    workdir.to_string_lossy().into_owned(),
+                ));
+            }
             let workdir = if spec.workdir.as_os_str().is_empty() {
                 CONTAINER_WORKSPACE.to_string()
             } else {
-                DockerDriver::map_path(session, &spec.workdir)?
+                let resolved = resolve_path_for_policy(&session.policy, &spec.workdir);
+                session
+                    .policy
+                    .check_read(&resolved)
+                    .map_err(|(kind, hint)| {
+                        SandboxError::denied(kind, resolved.display().to_string(), hint)
+                    })?;
+                DockerDriver::map_path(session, &resolved)?
             };
             Ok((
-                session.container.clone(),
+                Some(session.container.clone()),
                 session.policy.clone(),
                 Arc::clone(&session.tracked_pids),
                 workdir,
             ))
         })?;
-        let host_env: BTreeMap<String, String> = std::env::vars().collect();
+        let host_env: BTreeMap<String, String> = std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+            .collect();
         let env = policy.env.filter_env(&host_env, &spec.env);
         let mut cmd = Command::new(&self.docker_bin);
-        cmd.arg("exec").arg("-i").arg("-w").arg(&workdir);
-        for (key, value) in &env {
-            cmd.arg("-e").arg(format!("{key}={value}"));
+        if let Some(container) = &container {
+            cmd.arg("exec").arg("-i").arg("-w").arg(&workdir);
+            for (key, value) in &env {
+                cmd.arg("-e").arg(format!("{key}={value}"));
+            }
+            cmd.arg(container)
+                .arg("/bin/bash")
+                .arg("-c")
+                .arg(&spec.command);
+        } else {
+            cmd = Command::new("/bin/bash");
+            cmd.arg("-c").arg(&spec.command);
+            cmd.current_dir(&workdir);
+            cmd.env_clear();
+            for (key, value) in &env {
+                cmd.env(key, value);
+            }
         }
-        cmd.arg(&container)
-            .arg("/bin/bash")
-            .arg("-c")
-            .arg(&spec.command);
         cmd.stdin(std::process::Stdio::null());
         cmd.stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::piped());
@@ -779,13 +956,24 @@ impl SandboxDriver for DockerDriver {
         if cancel.is_cancelled() {
             return Err(SandboxError::execution("container read cancelled"));
         }
-        let (container, cpath) = self.session(handle, |session| {
-            session.policy.check_read(path).map_err(|(kind, hint)| {
-                SandboxError::denied(kind, path.display().to_string(), hint)
-            })?;
-            let cpath = DockerDriver::map_path(session, path)?;
-            Ok((session.container.clone(), cpath))
+        let (container, cpath, direct_path) = self.session(handle, |session| {
+            let resolved = resolve_path_for_policy(&session.policy, path);
+            session
+                .policy
+                .check_read(&resolved)
+                .map_err(|(kind, hint)| {
+                    SandboxError::denied(kind, resolved.display().to_string(), hint)
+                })?;
+            if session.container.is_empty() {
+                return Ok((session.container.clone(), String::new(), Some(resolved)));
+            }
+            let cpath = DockerDriver::map_path(session, &resolved)?;
+            Ok((session.container.clone(), cpath, None))
         })?;
+        if let Some(path) = direct_path {
+            return std::fs::read(&path)
+                .map_err(|err| SandboxError::execution(format!("read {}: {err}", path.display())));
+        }
         let script = "if [ -L \"$1\" ]; then exit 42; fi; exec /bin/cat -- \"$1\"";
         let output = self
             .container_output(
@@ -825,19 +1013,35 @@ impl SandboxDriver for DockerDriver {
         if cancel.is_cancelled() {
             return Err(SandboxError::execution("container write cancelled"));
         }
-        let (container, cpath) = self.session(handle, |session| {
-            session.policy.check_write(path).map_err(|(kind, hint)| {
-                SandboxError::denied(kind, path.display().to_string(), hint)
-            })?;
-            let cpath = DockerDriver::map_path(session, path)?;
-            Ok((session.container.clone(), cpath))
+        let (container, cpath, direct_path) = self.session(handle, |session| {
+            let resolved = resolve_path_for_policy(&session.policy, path);
+            session
+                .policy
+                .check_write(&resolved)
+                .map_err(|(kind, hint)| {
+                    SandboxError::denied(kind, resolved.display().to_string(), hint)
+                })?;
+            if session.container.is_empty() {
+                return Ok((session.container.clone(), String::new(), Some(resolved)));
+            }
+            let cpath = DockerDriver::map_path(session, &resolved)?;
+            Ok((session.container.clone(), cpath, None))
         })?;
+        if let Some(path) = direct_path {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|err| SandboxError::execution(err.to_string()))?;
+            }
+            return std::fs::write(&path, bytes).map_err(|err| {
+                SandboxError::execution(format!("write {}: {err}", path.display()))
+            });
+        }
         let dir = Path::new(&cpath)
             .parent()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| CONTAINER_WORKSPACE.to_string());
         let temp = format!("{cpath}.loom-tmp-{}", std::process::id());
-        let script = "if [ -L \"$3\" ] || [ -d \"$3\" ]; then exit 42; fi; mkdir -p -- \"$1\" && cat > \"$2\" && mv -- \"$2\" \"$3\"";
+        let script = "if [ -L \"$3\" ] || [ -d \"$3\" ]; then exit 42; fi; mkdir -p -- \"$1\" || exit 1; tmp=$(mktemp \"$3.loom-tmp-XXXXXX\") || exit 1; trap 'rm -f -- \"$tmp\"' EXIT; cat > \"$tmp\" || exit 1; mv -f -- \"$tmp\" \"$3\" || exit 1; trap - EXIT";
         let mut child = Command::new(&self.docker_bin)
             .arg("exec")
             .arg("-i")
@@ -852,6 +1056,7 @@ impl SandboxDriver for DockerDriver {
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
             .spawn()
             .map_err(|err| SandboxError::execution(format!("spawn container write: {err}")))?;
         if let Some(mut stdin) = child.stdin.take() {
@@ -860,9 +1065,9 @@ impl SandboxDriver for DockerDriver {
                 .await
                 .map_err(|err| SandboxError::execution(format!("write container stdin: {err}")))?;
         }
-        let output = child
-            .wait_with_output()
+        let output = tokio::time::timeout(Duration::from_secs(20), child.wait_with_output())
             .await
+            .map_err(|_| SandboxError::execution("container write timed out"))?
             .map_err(|err| SandboxError::execution(format!("wait container write: {err}")))?;
         if output.status.code() == Some(42) {
             return Err(SandboxError::denied(
@@ -889,13 +1094,30 @@ impl SandboxDriver for DockerDriver {
         if cancel.is_cancelled() {
             return Err(SandboxError::execution("container metadata cancelled"));
         }
-        let (container, cpath) = self.session(handle, |session| {
-            session.policy.check_read(path).map_err(|(kind, hint)| {
-                SandboxError::denied(kind, path.display().to_string(), hint)
-            })?;
-            let cpath = DockerDriver::map_path(session, path)?;
-            Ok((session.container.clone(), cpath))
+        let (container, cpath, direct_path) = self.session(handle, |session| {
+            let resolved = resolve_path_for_policy(&session.policy, path);
+            session
+                .policy
+                .check_read(&resolved)
+                .map_err(|(kind, hint)| {
+                    SandboxError::denied(kind, resolved.display().to_string(), hint)
+                })?;
+            if session.container.is_empty() {
+                return Ok((session.container.clone(), String::new(), Some(resolved)));
+            }
+            let cpath = DockerDriver::map_path(session, &resolved)?;
+            Ok((session.container.clone(), cpath, None))
         })?;
+        if let Some(path) = direct_path {
+            let meta = std::fs::symlink_metadata(&path)
+                .map_err(|err| SandboxError::execution(err.to_string()))?;
+            return Ok(FsMetadata {
+                len: meta.len(),
+                is_file: meta.is_file(),
+                is_dir: meta.is_dir(),
+                is_symlink: meta.file_type().is_symlink(),
+            });
+        }
         let script = "if [ -L \"$1\" ]; then echo symlink; elif [ -d \"$1\" ]; then echo dir; elif [ -f \"$1\" ]; then wc -c < \"$1\"; else exit 44; fi";
         let output = self
             .container_output(
@@ -977,6 +1199,7 @@ impl SandboxDriver for DockerDriver {
                     }
                     None => root.clone(),
                 };
+                let base_host = resolve_path_for_policy(&session.policy, &base_host);
                 session
                     .policy
                     .check_read(&base_host)
@@ -1016,7 +1239,7 @@ impl SandboxDriver for DockerDriver {
                     continue;
                 };
                 let host_path = container_to_host_path(&policy, path);
-                if policy.check_read(&host_path).is_err() {
+                if path_contains_git_or_loom(&host_path) || policy.check_read(&host_path).is_err() {
                     continue;
                 }
                 if glob_filter.as_deref().is_some_and(|glob| {
@@ -1181,10 +1404,10 @@ impl SandboxDriver for DockerDriver {
             if !selected(relative) {
                 continue;
             }
-            let host_path = policy.workspace_root.join(relative);
-            if path_is_protected(&policy, &host_path) {
+            if path_is_protected(&policy, &policy.workspace_root.join(relative)) {
                 continue;
             }
+            let host_path = safe_apply_host_path(&policy, relative)?;
             if host_path.is_dir() {
                 return Err(SandboxError::execution(format!(
                     "apply conflict: host path {} is a directory",
@@ -1205,10 +1428,10 @@ impl SandboxDriver for DockerDriver {
             if !selected(relative) {
                 continue;
             }
-            let host_path = policy.workspace_root.join(relative);
-            if path_is_protected(&policy, &host_path) {
+            if path_is_protected(&policy, &policy.workspace_root.join(relative)) {
                 continue;
             }
+            let host_path = safe_apply_host_path(&policy, relative)?;
             let new_bytes = current.get(relative);
             let base = base_snapshot.get(relative);
             if new_bytes == base {
@@ -1260,35 +1483,33 @@ impl SandboxDriver for DockerDriver {
             guard.remove(&handle.session_id)
         };
         if let Some(session) = session {
-            let _ = self
-                .docker_output(&["rm".to_string(), "-f".to_string(), session.container])
-                .await;
-            if let Ok(mut pids) = session.tracked_pids.lock() {
-                for pid in pids.drain(..) {
-                    kill_process_group(Some(pid));
-                }
-            }
-            let _ = std::fs::remove_dir_all(&session.state_root);
-            if let Some(dir) = session.isolated_dir
-                && !dir.starts_with(&session.state_root)
-            {
-                let _ = std::fs::remove_dir_all(dir);
-            }
+            self.cleanup_session(session).await;
         }
         Ok(())
     }
 }
 
-fn path_is_protected(policy: &SandboxPolicy, path: &Path) -> bool {
-    if path.components().any(|component| {
-        matches!(
-            component,
-            std::path::Component::Normal(part) if part == ".git" || part == ".loom"
-        )
-    }) {
-        return true;
+impl DockerDriver {
+    async fn cleanup_session(&self, session: DockerSession) {
+        if !session.container.is_empty() {
+            let _ = self
+                .docker_output(&["rm".to_string(), "-f".to_string(), session.container])
+                .await;
+        }
+        if let Ok(mut pids) = session.tracked_pids.lock() {
+            for pid in pids.drain(..) {
+                kill_process_group(Some(pid));
+            }
+        }
+        if !session.state_root.as_os_str().is_empty() {
+            let _ = std::fs::remove_dir_all(&session.state_root);
+        }
+        if let Some(dir) = session.isolated_dir
+            && !dir.starts_with(&session.state_root)
+        {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
-    policy.is_write_denied(path) || policy.is_read_denied(path)
 }
 
 fn deliver_docker_output(
@@ -1411,4 +1632,113 @@ mod tests {
             PathBuf::from("/opt/other/file")
         );
     }
+}
+
+#[cfg(all(test, unix))]
+fn fake_docker(log_path: &Path) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let script_path = log_path.with_extension("sh");
+    let log = log_path.display();
+    let script = format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n", log);
+    std::fs::write(&script_path, script).unwrap();
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script_path.to_string_lossy().into_owned()
+}
+
+#[test]
+fn apply_rejects_symlinked_parent_escape() {
+    let ws = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(outside.path(), ws.path().join("escape")).unwrap();
+    let policy = SandboxPolicy::workspace_default(ws.path());
+    let err = safe_apply_host_path(&policy, Path::new("escape/pwn.txt")).unwrap_err();
+    assert!(err.to_string().contains("[sandbox-denied:write]"), "{err}");
+    assert!(safe_apply_host_path(&policy, Path::new("src/main.rs")).is_ok());
+}
+
+#[test]
+fn resolve_policy_path_maps_workspace_alias() {
+    let ws = tempfile::tempdir().unwrap();
+    let policy = SandboxPolicy::workspace_default(ws.path());
+    let canonical_ws = std::fs::canonicalize(ws.path()).unwrap();
+    let resolved = resolve_path_for_policy(&policy, &ws.path().join("a.txt"));
+    assert!(
+        resolved.starts_with(&canonical_ws),
+        "{}",
+        resolved.display()
+    );
+}
+
+#[tokio::test]
+async fn docker_prepare_hardens_container_and_rejects_duplicate_sessions() {
+    let log_dir = tempfile::tempdir().unwrap();
+    let log = log_dir.path().join("docker.log");
+    let bin = fake_docker(&log);
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(ws.path().join(".git")).unwrap();
+    std::fs::write(ws.path().join(".env.local"), b"secret").unwrap();
+    let driver = DockerDriver::new()
+        .with_docker_bin(bin)
+        .with_state_dir(log_dir.path().join("state"));
+    let policy = SandboxPolicy::workspace_default(ws.path());
+    let handle = driver.prepare_session("dup", &policy).await.unwrap();
+    let first = std::fs::read_to_string(&log).unwrap();
+    assert!(first.contains("--cap-drop=ALL"), "{first}");
+    assert!(
+        first.contains("--security-opt=no-new-privileges"),
+        "{first}"
+    );
+    assert!(first.contains("--read-only"), "{first}");
+    assert!(first.contains("--network=none"), "{first}");
+    assert!(first.contains("--user="), "{first}");
+    assert!(first.contains(":ro"), "{first}");
+
+    let _second = driver.prepare_session("dup", &policy).await.unwrap();
+    let second = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        second
+            .lines()
+            .filter(|line| line.starts_with("rm -f "))
+            .count()
+            >= 1,
+        "duplicate prepare must clean previous container: {second}"
+    );
+    driver.destroy(&handle).await.unwrap();
+    driver.destroy(&_second).await.unwrap();
+}
+
+#[tokio::test]
+async fn docker_danger_full_access_runs_on_host_without_container() {
+    let log_dir = tempfile::tempdir().unwrap();
+    let log = log_dir.path().join("docker.log");
+    let bin = fake_docker(&log);
+    let ws = tempfile::tempdir().unwrap();
+    let driver = DockerDriver::new()
+        .with_docker_bin(bin)
+        .with_state_dir(log_dir.path().join("state"));
+    let policy = SandboxPolicy::danger_full_access(ws.path());
+    let handle = driver.prepare_session("danger", &policy).await.unwrap();
+    let mut sink = |_event| {};
+    let out = driver
+        .exec(
+            &handle,
+            ExecSpec {
+                command: "echo danger-ok".into(),
+                workdir: ws.path().to_path_buf(),
+                env: BTreeMap::new(),
+                timeout: Some(Duration::from_secs(5)),
+            },
+            CancellationToken::new(),
+            &mut sink,
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.exit_code, Some(0), "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("danger-ok"), "{}", out.stdout);
+    let log_contents = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        !log_contents.lines().any(|line| line.starts_with("run ")),
+        "danger mode must not create a container: {log_contents}"
+    );
+    driver.destroy(&handle).await.unwrap();
 }

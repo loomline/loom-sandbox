@@ -24,6 +24,7 @@ pub struct MockDriver {
     available: bool,
     unavailable_reason: Option<String>,
     sessions: Mutex<HashMap<String, MockSession>>,
+    network_allowlists: Mutex<HashMap<String, Vec<String>>>,
     scripted_exec: Mutex<VecDeque<Result<ExecOutcome, SandboxError>>>,
     exec_calls: AtomicUsize,
 }
@@ -48,6 +49,7 @@ impl MockDriver {
             available: true,
             unavailable_reason: None,
             sessions: Mutex::new(HashMap::new()),
+            network_allowlists: Mutex::new(HashMap::new()),
             scripted_exec: Mutex::new(VecDeque::new()),
             exec_calls: AtomicUsize::new(0),
         }
@@ -79,6 +81,15 @@ impl MockDriver {
             .expect("sessions lock")
             .get(session_id)
             .map(|session| session.policy.clone())
+    }
+
+    pub fn network_allowlist(&self, session_id: &str) -> Vec<String> {
+        self.network_allowlists
+            .lock()
+            .expect("allowlist lock")
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub fn seed_file(&self, session_id: &str, path: impl Into<PathBuf>, bytes: impl Into<Vec<u8>>) {
@@ -185,8 +196,19 @@ impl SandboxDriver for MockDriver {
             });
         }
         self.exec_calls.fetch_add(1, Ordering::SeqCst);
-        // Ensure the session exists before returning a result.
-        let _ = self.with_session(handle, |_| Ok(()))?;
+        // Ensure the session exists and the workdir stays inside policy scope.
+        let workdir = normalize_lexical(&spec.workdir);
+        self.with_session(handle, |session| {
+            if !spec.workdir.as_os_str().is_empty() {
+                session
+                    .policy
+                    .check_read(&workdir)
+                    .map_err(|(kind, hint)| {
+                        SandboxError::denied(kind, workdir.display().to_string(), hint)
+                    })?;
+            }
+            Ok(())
+        })?;
         let outcome = self
             .scripted_exec
             .lock()
@@ -321,6 +343,9 @@ impl SandboxDriver for MockDriver {
                         root.as_path(),
                         path.as_deref(),
                     );
+                    session.policy.check_read(&base).map_err(|(kind, hint)| {
+                        SandboxError::denied(kind, base.display().to_string(), hint)
+                    })?;
                     for file in session.files.keys() {
                         if session.policy.is_read_denied(file) || !file.starts_with(&base) {
                             continue;
@@ -350,6 +375,9 @@ impl SandboxDriver for MockDriver {
                         root.as_path(),
                         path.as_deref(),
                     );
+                    session.policy.check_read(&base).map_err(|(kind, hint)| {
+                        SandboxError::denied(kind, base.display().to_string(), hint)
+                    })?;
                     for (file, bytes) in &session.files {
                         if session.policy.is_read_denied(file) || !file.starts_with(&base) {
                             continue;
@@ -381,12 +409,29 @@ impl SandboxDriver for MockDriver {
         })
     }
 
+    async fn set_network_allowlist(
+        &self,
+        handle: &SandboxHandle,
+        domains: &[String],
+    ) -> Result<(), SandboxError> {
+        self.with_session(handle, |_| Ok(()))?;
+        self.network_allowlists
+            .lock()
+            .map_err(|_| SandboxError::execution("mock allowlist lock poisoned"))?
+            .insert(handle.session_id.clone(), domains.to_vec());
+        Ok(())
+    }
+
     async fn destroy(&self, handle: &SandboxHandle) -> Result<(), SandboxError> {
         let mut guard = self
             .sessions
             .lock()
             .map_err(|_| SandboxError::Execution("mock session lock poisoned".into()))?;
         guard.remove(&handle.session_id);
+        self.network_allowlists
+            .lock()
+            .map_err(|_| SandboxError::execution("mock allowlist lock poisoned"))?
+            .remove(&handle.session_id);
         Ok(())
     }
 }
@@ -472,6 +517,43 @@ mod tests {
             env: EnvPolicy::default(),
             limits: ResourceLimits::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn default_probe_and_allowlist_fail_closed() {
+        struct BareDriver;
+        #[async_trait]
+        impl SandboxDriver for BareDriver {
+            fn name(&self) -> &'static str {
+                "bare"
+            }
+            async fn prepare_session(
+                &self,
+                session_id: &str,
+                _policy: &SandboxPolicy,
+            ) -> Result<SandboxHandle, SandboxError> {
+                Ok(SandboxHandle {
+                    session_id: session_id.to_string(),
+                    driver_name: self.name().to_string(),
+                })
+            }
+            async fn destroy(&self, _handle: &SandboxHandle) -> Result<(), SandboxError> {
+                Ok(())
+            }
+        }
+        let driver = BareDriver;
+        assert!(matches!(
+            driver.probe().await,
+            Err(SandboxError::Unavailable(_))
+        ));
+        let handle = SandboxHandle {
+            session_id: "s".into(),
+            driver_name: "bare".into(),
+        };
+        assert!(matches!(
+            driver.set_network_allowlist(&handle, &["a".into()]).await,
+            Err(SandboxError::Unavailable(_))
+        ));
     }
 
     #[tokio::test]
