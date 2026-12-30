@@ -110,18 +110,13 @@ fn sandbox_exec_path() -> Option<PathBuf> {
     None
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 fn is_trusted_launcher(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
     meta.is_file() && meta.uid() == 0 && (meta.mode() & 0o022) == 0
-}
-
-#[cfg(not(unix))]
-fn is_trusted_launcher(path: &Path) -> bool {
-    path.is_file()
 }
 
 #[cfg(not(target_os = "macos"))]

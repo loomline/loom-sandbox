@@ -22,43 +22,52 @@ impl NativeOsDriver {
         Self::default()
     }
 
-    pub fn with_state_dir(mut self, state_dir: impl Into<std::path::PathBuf>) -> Self {
+    pub fn with_state_dir(self, state_dir: impl Into<std::path::PathBuf>) -> Self {
         #[cfg(target_os = "macos")]
         {
-            self.seatbelt = self.seatbelt.with_state_dir(state_dir);
+            Self {
+                seatbelt: self.seatbelt.with_state_dir(state_dir),
+                ..self
+            }
         }
         #[cfg(not(target_os = "macos"))]
         {
             let _ = state_dir;
+            self
         }
-        self
     }
 
-    pub fn with_interactive(mut self, interactive: bool) -> Self {
+    pub fn with_interactive(self, interactive: bool) -> Self {
         #[cfg(target_os = "macos")]
         {
-            self.seatbelt = self.seatbelt.with_interactive(interactive);
+            Self {
+                seatbelt: self.seatbelt.with_interactive(interactive),
+                ..self
+            }
         }
         #[cfg(not(target_os = "macos"))]
         {
             let _ = interactive;
+            self
         }
-        self
     }
 
     pub fn with_approval_broker(
-        mut self,
+        self,
         broker: std::sync::Arc<dyn loom_sandbox_proxy::NetworkApprovalBroker>,
     ) -> Self {
         #[cfg(target_os = "macos")]
         {
-            self.seatbelt = self.seatbelt.with_approval_broker(broker);
+            Self {
+                seatbelt: self.seatbelt.with_approval_broker(broker),
+                ..self
+            }
         }
         #[cfg(not(target_os = "macos"))]
         {
             let _ = broker;
+            self
         }
-        self
     }
 }
 

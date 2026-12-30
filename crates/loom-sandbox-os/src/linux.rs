@@ -422,6 +422,23 @@ pub fn build_bwrap_args(policy: &SandboxPolicy) -> Vec<String> {
     };
 
     // Deny writes by read-only bind mounts on top of the writable workspace.
+    let mut write_masked: Vec<PathBuf> = Vec::new();
+    let under_readonly_mask = |path: &Path, write_masked: &[PathBuf]| {
+        read_masked
+            .iter()
+            .any(|masked| prefix_contains(masked, path))
+            || write_masked
+                .iter()
+                .any(|masked| prefix_contains(masked, path))
+    };
+    let mount_is_writable = |path: &Path| {
+        policy.mode == SandboxMode::WorkspaceWrite
+            && (prefix_contains(&policy.workspace_root, path)
+                || policy
+                    .extra_write_paths
+                    .iter()
+                    .any(|root| prefix_contains(root, path)))
+    };
     for entry in &policy.deny_write_paths {
         let raw = entry.to_string_lossy();
         if raw.ends_with('*') {
@@ -438,6 +455,7 @@ pub fn build_bwrap_args(policy: &SandboxPolicy) -> Vec<String> {
                         args.push(path.to_string_lossy().into_owned());
                         args.push(path.to_string_lossy().into_owned());
                     }
+                    write_masked.push(path);
                 }
             }
             continue;
@@ -451,19 +469,29 @@ pub fn build_bwrap_args(policy: &SandboxPolicy) -> Vec<String> {
             args.push("--ro-bind".into());
             args.push("/dev/null".into());
             args.push(raw.into_owned());
+            write_masked.push(entry.clone());
         } else if entry.exists() {
             args.push("--ro-bind".into());
             args.push(raw.clone().into_owned());
             args.push(raw.into_owned());
-        } else if entry
-            .parent()
-            .is_some_and(|parent| mounted(parent) && parent.exists())
+            write_masked.push(entry.clone());
+        } else if !under_readonly_mask(entry, &write_masked)
+            && entry
+                .parent()
+                .is_some_and(|parent| mounted(parent) && parent.exists())
         {
-            // Bind /dev/null at the missing path so the sandboxed process cannot
-            // create it (for example `.git`, `.loom`).
-            args.push("--ro-bind".into());
-            args.push("/dev/null".into());
-            args.push(raw.into_owned());
+            if mount_is_writable(entry) {
+                // Bind /dev/null at the missing path so the sandboxed process cannot
+                // create it (for example `.git`, `.loom`).
+                args.push("--ro-bind".into());
+                args.push("/dev/null".into());
+                args.push(raw.into_owned());
+                write_masked.push(entry.clone());
+            } else {
+                // Read-only (or read-only extra) mounts cannot create the path,
+                // and bwrap cannot install a mask mount point under a read-only
+                // bind, so there is nothing to add here.
+            }
         }
     }
     // Protect nested repository/workflow directories too when the root entry
@@ -722,6 +750,24 @@ mod tests {
             assert!(
                 joined.contains(&format!("--ro-bind {0} {0}", path.display())),
                 "nested protected dir must be read-only: {joined}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_only_workspace_omits_missing_write_masks() {
+        let ws = tempfile::tempdir().unwrap();
+        fs::write(ws.path().join("file.txt"), b"x").unwrap();
+        let policy = SandboxPolicy::read_only(ws.path());
+        let args = build_bwrap_args(&policy);
+        let joined = args.join(" ");
+        for name in [".git", ".loom"] {
+            assert!(
+                !joined.contains(&format!(
+                    "--ro-bind /dev/null {}",
+                    ws.path().join(name).display()
+                )),
+                "read-only workspace must not try to create missing masks: {joined}"
             );
         }
     }

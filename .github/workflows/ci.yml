@@ -22,6 +22,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - name: Prepare Linux sandbox test prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          sudo sysctl -w kernel.unprivileged_userns_clone=1
+          if sudo sysctl -a 2>/dev/null | grep -q '^kernel.apparmor_restrict_unprivileged_userns'; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends bubblewrap
+          docker pull debian:bookworm-slim
       - name: Format
         working-directory: loom-sandbox
         run: cargo fmt --all -- --check
@@ -30,4 +40,7 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         working-directory: loom-sandbox
+        env:
+          LOOM_SANDBOX_REQUIRE_BWRAP: ${{ runner.os == 'Linux' && '1' || '0' }}
+          LOOM_SANDBOX_REQUIRE_DOCKER: ${{ runner.os == 'Linux' && '1' || '0' }}
         run: cargo test --workspace

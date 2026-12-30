@@ -8,23 +8,33 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use loom_core::CancellationToken;
-use loom_sandbox_core::{ExecSpec, NetworkPolicy, SandboxDriver, SandboxPolicy};
+use loom_sandbox_core::{
+    ExecSpec, NetworkPolicy, SandboxDriver, SandboxError, SandboxPolicy, WorkspaceMountMode,
+};
 use loom_sandbox_os::BubblewrapDriver;
+
+fn required(env_key: &str) -> bool {
+    std::env::var(env_key).is_ok_and(|value| !value.is_empty() && value != "0")
+}
 
 async fn probe_or_skip(driver: &BubblewrapDriver) -> bool {
     match driver.probe().await {
         Ok(()) => true,
         Err(err) => {
+            if required("LOOM_SANDBOX_REQUIRE_BWRAP") {
+                panic!("bwrap acceptance required but unavailable: {err}");
+            }
             eprintln!("skipping bwrap acceptance: {err}");
             false
         }
     }
 }
 
-async fn run(
+async fn run_with_env(
     driver: &BubblewrapDriver,
     handle: &loom_sandbox_core::SandboxHandle,
     command: &str,
+    env: BTreeMap<String, String>,
 ) -> loom_sandbox_core::ExecOutcome {
     let mut sink = |_event| {};
     driver
@@ -33,7 +43,7 @@ async fn run(
             ExecSpec {
                 command: command.into(),
                 workdir: PathBuf::new(),
-                env: BTreeMap::new(),
+                env,
                 timeout: Some(Duration::from_secs(10)),
             },
             CancellationToken::new(),
@@ -41,6 +51,14 @@ async fn run(
         )
         .await
         .unwrap_or_else(|err| panic!("bwrap exec failed for `{command}`: {err}"))
+}
+
+async fn run(
+    driver: &BubblewrapDriver,
+    handle: &loom_sandbox_core::SandboxHandle,
+    command: &str,
+) -> loom_sandbox_core::ExecOutcome {
+    run_with_env(driver, handle, command, BTreeMap::new()).await
 }
 
 #[tokio::test]
@@ -87,28 +105,131 @@ async fn bwrap_enforces_filesystem_masks_env_stripping_and_network_deny() {
     assert_ne!(out.exit_code, Some(0));
     assert!(!ws.path().join(".git/hooks/pre-commit").exists());
 
-    // Host secrets in the parent environment must not leak into the sandbox.
-    // SAFETY: test process is single-threaded with respect to this variable use.
-    unsafe { std::env::set_var("ANTHROPIC_API_KEY", "sk-bwrap-secret") };
-    let out = run(&driver, &handle, "echo key=$ANTHROPIC_API_KEY").await;
-    assert!(!out.stdout.contains("sk-bwrap-secret"), "{}", out.stdout);
-    assert!(out.stdout.contains("key="), "{}", out.stdout);
-
-    // Network namespace is unshared: loopback/external connects must fail.
-    let out = run(
+    // Denied env keys must never reach the sandbox process, while allowlisted
+    // keys still pass through. Avoid mutating the test process environment,
+    // which would race with other tests running in parallel.
+    let mut env = BTreeMap::new();
+    env.insert(
+        "ANTHROPIC_API_KEY".to_string(),
+        "sk-bwrap-secret".to_string(),
+    );
+    env.insert("LANG".to_string(), "C".to_string());
+    let out = run_with_env(
         &driver,
         &handle,
-        "curl -sS --max-time 3 https://example.com > /dev/null",
+        "echo key=$ANTHROPIC_API_KEY lang=$LANG",
+        env.clone(),
     )
     .await;
-    assert_ne!(
+    assert_eq!(
         out.exit_code,
         Some(0),
-        "network must be denied: {}",
-        out.stdout
+        "stdout={} stderr={}",
+        out.stdout,
+        out.stderr
     );
+    assert!(!out.stdout.contains("sk-bwrap-secret"), "{}", out.stdout);
+    assert!(out.stdout.contains("key="), "{}", out.stdout);
+    assert!(out.stdout.contains("lang=C"), "{}", out.stdout);
+
+    // Network namespace is unshared: bash's built-in /dev/tcp fails for both
+    // external and loopback destinations without depending on curl being installed.
+    for probe in [
+        "exec 3<>/dev/tcp/1.1.1.1/80",
+        "exec 3<>/dev/tcp/127.0.0.1/9",
+    ] {
+        let out = run(&driver, &handle, probe).await;
+        assert_ne!(
+            out.exit_code,
+            Some(0),
+            "network must be denied for `{probe}`: stdout={} stderr={}",
+            out.stdout,
+            out.stderr
+        );
+        let stderr = out.stderr.to_ascii_lowercase();
+        assert!(
+            !stderr.contains("no such file") && !stderr.contains("not found"),
+            "`{probe}` failed for a missing binary rather than network denial: {}",
+            out.stderr
+        );
+    }
 
     driver.destroy(&handle).await.unwrap();
+}
+
+#[tokio::test]
+async fn bwrap_probe_failure_stays_fail_closed() {
+    let driver = BubblewrapDriver::new();
+    if driver.probe().await.is_ok() {
+        // This host can run bwrap; the missing-binary fail-closed path is
+        // exercised on hosts/images without a trusted bwrap binary.
+        return;
+    }
+    if required("LOOM_SANDBOX_REQUIRE_BWRAP") {
+        // Required CI runs are expected to have a working bwrap; do not let
+        // this test silently become a no-op there.
+        panic!("bwrap is required but probe failed");
+    }
+    let ws = tempfile::tempdir().unwrap();
+    let policy = SandboxPolicy::workspace_default(ws.path());
+    let err = driver
+        .prepare_session("bwrap-fail-closed", &policy)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SandboxError::Unavailable(_)), "{err}");
+}
+
+#[tokio::test]
+async fn bwrap_read_only_mode_blocks_workspace_writes() {
+    let driver = BubblewrapDriver::new();
+    if !probe_or_skip(&driver).await {
+        return;
+    }
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::write(ws.path().join("file.txt"), b"base").unwrap();
+    let policy = SandboxPolicy::read_only(ws.path());
+    let handle = driver
+        .prepare_session("bwrap-read-only", &policy)
+        .await
+        .unwrap();
+    let out = run(&driver, &handle, "cat file.txt").await;
+    assert_eq!(
+        out.exit_code,
+        Some(0),
+        "stdout={} stderr={}",
+        out.stdout,
+        out.stderr
+    );
+    assert_eq!(out.stdout.trim(), "base");
+    let out = run(&driver, &handle, "echo pwn > file.txt").await;
+    assert_ne!(out.exit_code, Some(0), "read-only mode must block writes");
+    assert_eq!(std::fs::read(ws.path().join("file.txt")).unwrap(), b"base");
+    driver.destroy(&handle).await.unwrap();
+}
+
+#[tokio::test]
+async fn bwrap_overlay_and_isolated_copy_mount_modes_fail_closed() {
+    let driver = BubblewrapDriver::new();
+    if !probe_or_skip(&driver).await {
+        return;
+    }
+    let ws = tempfile::tempdir().unwrap();
+    for mount_mode in [
+        WorkspaceMountMode::Overlay,
+        WorkspaceMountMode::IsolatedCopy,
+    ] {
+        let mut policy = SandboxPolicy::workspace_default(ws.path());
+        policy.mount_mode = mount_mode;
+        let err = driver
+            .prepare_session("bwrap-mount-mode", &policy)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SandboxError::Unavailable(_)), "{err}");
+        assert!(
+            err.to_string().contains(mount_mode.as_str()),
+            "mount mode must be rejected explicitly: {err}"
+        );
+    }
 }
 
 #[tokio::test]

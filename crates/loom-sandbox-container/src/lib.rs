@@ -409,13 +409,28 @@ fn create_mask(state_root: &Path, next: &mut u32, is_dir: bool) -> Result<PathBu
 }
 
 fn push_bind(mounts: &mut Vec<String>, source: &Path, dest: &str, read_only: bool) {
-    mounts.push("-v".into());
-    mounts.push(format!(
+    let spec = format!(
         "{}:{}{}",
         source.display(),
         dest,
         if read_only { ":ro" } else { "" }
-    ));
+    );
+    // A later mount for the same destination (for example a deny-read mask
+    // over an extra read mount) replaces the earlier one; Docker rejects
+    // duplicate mount points outright.
+    let mut index = 1;
+    while index < mounts.len() {
+        let existing = mounts[index].strip_suffix(":ro").unwrap_or(&mounts[index]);
+        if let Some((_, existing_dest)) = existing.rsplit_once(':')
+            && existing_dest == dest
+        {
+            mounts[index] = spec;
+            return;
+        }
+        index += 2;
+    }
+    mounts.push("-v".into());
+    mounts.push(spec);
 }
 
 fn container_to_host_path(policy: &SandboxPolicy, container_path: &str) -> PathBuf {
@@ -814,16 +829,12 @@ impl SandboxDriver for DockerDriver {
                 }
             }
         };
-        mounts.push("-v".into());
-        mounts.push(format!(
-            "{}:{CONTAINER_WORKSPACE}{}",
-            mount_source.display(),
-            if canonical_policy.mode == SandboxMode::ReadOnly {
-                ":ro"
-            } else {
-                ""
-            }
-        ));
+        push_bind(
+            &mut mounts,
+            &mount_source,
+            CONTAINER_WORKSPACE,
+            canonical_policy.mode == SandboxMode::ReadOnly,
+        );
         for read_path in &canonical_policy.extra_read_paths {
             if read_path.exists() {
                 push_bind(&mut mounts, read_path, &read_path.to_string_lossy(), true);
@@ -1117,7 +1128,9 @@ impl SandboxDriver for DockerDriver {
         if let Some(container) = &container {
             let cmd_id = NEXT_CONTAINER_ID.fetch_add(1, Ordering::Relaxed);
             pidfile = format!("/tmp/loom-sandbox-cmd-{}-{cmd_id}.pid", std::process::id());
-            let wrapper = "if command -v setsid >/dev/null 2>&1; then exec setsid /bin/sh -c 'echo $$ > \"$1\"; exec /bin/bash -c \"$2\"' sh \"$1\" \"$2\"; else echo $$ > \"$1\"; exec /bin/bash -c \"$2\"; fi";
+            // `setsid -w` waits for the session leader and forwards its exit
+            // status; plain `setsid` exits 0 immediately when it forks.
+            let wrapper = "if command -v setsid >/dev/null 2>&1; then exec setsid -w /bin/sh -c 'echo $$ > \"$1\"; exec /bin/bash -c \"$2\"' sh \"$1\" \"$2\"; else echo $$ > \"$1\"; exec /bin/bash -c \"$2\"; fi";
             cmd.arg("exec").arg("-i").arg("-w").arg(&workdir);
             for (key, value) in &env {
                 cmd.arg("-e").arg(format!("{key}={value}"));
