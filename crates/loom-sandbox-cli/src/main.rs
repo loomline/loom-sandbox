@@ -688,9 +688,14 @@ async fn main() -> ExitCode {
         timeout: None,
     };
     let outcome = if config.escalate {
-        shell
-            .exec_escalated(request, CancellationToken::new(), &mut sink)
-            .await
+        match shell.approve_escalation_once(&request, "UNSANDBOXED cli --escalate --confirm") {
+            Ok(ticket) => {
+                shell
+                    .exec_unsandboxed_once(ticket, request, CancellationToken::new(), &mut sink)
+                    .await
+            }
+            Err(err) => Err(err),
+        }
     } else {
         shell
             .exec(request, CancellationToken::new(), &mut sink)

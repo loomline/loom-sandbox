@@ -1,7 +1,7 @@
 //! `loom_tools::ShellBackend` adapter routing commands through a [`SandboxDriver`].
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -17,21 +17,59 @@ use loom_tools::shell::{
 };
 
 use crate::path_policy::SharedPolicy;
+use crate::permission::UNSANDBOXED_REASON_PREFIX;
 use crate::stats::SandboxStats;
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(0);
+static NEXT_ESCALATION_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Move-only, single-use ticket authorizing one specific `(session_id, command,
+/// workdir)` request to run outside the sandbox via
+/// [`SandboxShellBackend::exec_unsandboxed_once`].
+#[derive(Debug)]
+pub struct EscalationTicket {
+    id: u64,
+    session_id: String,
+    command: String,
+    workdir: PathBuf,
+    reason: String,
+}
+
+impl EscalationTicket {
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub fn command(&self) -> &str {
+        &self.command
+    }
+
+    pub fn workdir(&self) -> &Path {
+        &self.workdir
+    }
+
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
+}
 
 /// Shared handle slot used by both the shell backend and `/sandbox` control so
 /// rebuilds and failed rollbacks can never leave stale handles behind.
 #[derive(Debug, Clone, Default)]
 pub struct SharedHandle {
     inner: Arc<std::sync::Mutex<Option<SandboxHandle>>>,
+    lifecycle: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl SharedHandle {
     pub fn new(handle: Option<SandboxHandle>) -> Self {
         Self {
             inner: Arc::new(std::sync::Mutex::new(handle)),
+            lifecycle: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -52,6 +90,12 @@ impl SharedHandle {
             .unwrap_or_else(|err| err.into_inner())
             .take()
     }
+
+    /// Serialize `prepare`, `destroy`, and `rebuild_session` transitions so
+    /// concurrent callers cannot observe a destroyed handle or race policies.
+    pub async fn lock_lifecycle(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.lifecycle.lock().await
+    }
 }
 
 /// `ShellBackend` executing every command inside a sandbox driver session.
@@ -62,6 +106,7 @@ pub struct SandboxShellBackend {
     session_id: String,
     audit: Option<Arc<AuditLog>>,
     stats: Option<Arc<SandboxStats>>,
+    pending_escalations: std::sync::Mutex<HashSet<u64>>,
 }
 
 impl std::fmt::Debug for SandboxShellBackend {
@@ -107,6 +152,7 @@ impl SandboxShellBackend {
             session_id: session_id.into(),
             audit: None,
             stats: None,
+            pending_escalations: std::sync::Mutex::new(HashSet::new()),
         }
     }
 
@@ -154,37 +200,28 @@ impl SandboxShellBackend {
 
     /// Eagerly prepare the underlying sandbox session and return its handle.
     pub async fn prepare(&self) -> Result<SandboxHandle, SandboxError> {
+        let _guard = self.handle.lock_lifecycle().await;
         if let Some(handle) = self.handle.get() {
             return Ok(handle);
+        }
+        if let Some(stats) = &self.stats {
+            self.driver.set_denial_observer(
+                &self.session_id,
+                Arc::clone(stats) as Arc<dyn loom_sandbox_core::DenialObserver>,
+            );
         }
         let policy = self.policy_store.snapshot();
         let handle = self
             .driver
             .prepare_session(&self.session_id, &policy)
             .await?;
-        let existing = {
-            let mut slot = self
-                .handle
-                .inner
-                .lock()
-                .unwrap_or_else(|err| err.into_inner());
-            match slot.clone() {
-                Some(existing) => Some(existing),
-                None => {
-                    *slot = Some(handle.clone());
-                    None
-                }
-            }
-        };
-        if let Some(existing) = existing {
-            let _ = self.driver.destroy(&handle).await;
-            return Ok(existing);
-        }
+        self.handle.set(Some(handle.clone()));
         Ok(handle)
     }
 
     /// Destroy the underlying sandbox session, releasing resources.
     pub async fn destroy(&self) -> Result<(), SandboxError> {
+        let _guard = self.handle.lock_lifecycle().await;
         if let Some(handle) = self.handle.take() {
             self.driver.destroy(&handle).await?;
         }
@@ -319,24 +356,124 @@ impl ShellBackend for SandboxShellBackend {
 }
 
 impl SandboxShellBackend {
-    /// Execute a single command on the host outside the sandbox after the host
-    /// has obtained an explicit single-use `UNSANDBOXED` approval.
+    /// Mint a single-use unsandboxed escalation ticket for one exact request
+    /// after the host has obtained an explicit `UNSANDBOXED` user approval.
     ///
-    /// This is the execution half of single-command escalation; callers must
-    /// gate it on the permission broker decision (`SandboxPermissionOverlay`)
-    /// and must never persist `allow_always` for it.
-    pub async fn exec_unsandboxed(
+    /// Fails closed if `reason` does not carry the `UNSANDBOXED` approval
+    /// marker. The returned ticket is move-only, bound to this backend
+    /// instance, command, and workdir, and consumed atomically on use.
+    pub fn approve_escalation_once(
         &self,
+        request: &ShellExecRequest,
+        reason: impl Into<String>,
+    ) -> Result<EscalationTicket, String> {
+        let reason = reason.into();
+        if !reason
+            .to_ascii_uppercase()
+            .contains(UNSANDBOXED_REASON_PREFIX)
+        {
+            let hint = "escalation approval must carry the UNSANDBOXED marker";
+            self.record_denial(
+                DenyKind::Escalation,
+                &request.workdir.display().to_string(),
+                hint,
+            );
+            return Err(SandboxError::denied(
+                DenyKind::Escalation,
+                request.workdir.display().to_string(),
+                hint,
+            )
+            .to_string());
+        }
+        let id = NEXT_ESCALATION_ID.fetch_add(1, Ordering::Relaxed);
+        self.pending_escalations
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(id);
+        if let Some(audit) = &self.audit {
+            let _ = audit.append(
+                AuditRecord::now(self.session_id.clone(), "escalation_approved_once")
+                    .with_kind(DenyKind::Escalation)
+                    .with_target(request.workdir.display().to_string())
+                    .with_detail(format!(
+                        "ticket={id}; reason={reason}; command: {}",
+                        request.command
+                    )),
+            );
+        }
+        Ok(EscalationTicket {
+            id,
+            session_id: self.session_id.clone(),
+            command: request.command.clone(),
+            workdir: request.workdir.clone(),
+            reason,
+        })
+    }
+
+    /// Execute a single command on the host outside the sandbox by consuming a
+    /// matching single-use [`EscalationTicket`].
+    ///
+    /// Fails closed if the ticket was not issued by this backend instance, was
+    /// already consumed, or does not match the request's session, command, and
+    /// workdir. The session policy itself is never modified.
+    pub async fn exec_unsandboxed_once(
+        &self,
+        ticket: EscalationTicket,
         request: ShellExecRequest,
         cancel: CancellationToken,
         on_output: ShellOutputSink<'_>,
     ) -> Result<ShellExecOutput, String> {
+        let registered = self
+            .pending_escalations
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(&ticket.id);
+        if !registered {
+            let hint = format!(
+                "unknown or already-consumed escalation ticket {}",
+                ticket.id
+            );
+            self.record_denial(
+                DenyKind::Escalation,
+                &request.workdir.display().to_string(),
+                &hint,
+            );
+            return Err(SandboxError::denied(
+                DenyKind::Escalation,
+                request.workdir.display().to_string(),
+                hint,
+            )
+            .to_string());
+        }
+        if ticket.session_id != self.session_id
+            || ticket.command != request.command
+            || ticket.workdir != request.workdir
+        {
+            let hint = format!(
+                "escalation ticket {} does not match requested session, command, or workdir",
+                ticket.id
+            );
+            self.record_denial(
+                DenyKind::Escalation,
+                &request.workdir.display().to_string(),
+                &hint,
+            );
+            return Err(SandboxError::denied(
+                DenyKind::Escalation,
+                request.workdir.display().to_string(),
+                hint,
+            )
+            .to_string());
+        }
         if let Some(audit) = &self.audit {
             let _ = audit.append(
                 AuditRecord::now(self.session_id.clone(), "escalation_executed")
                     .with_kind(DenyKind::Escalation)
                     .with_target(request.workdir.display().to_string())
-                    .with_detail(format!("command: {}", request.command)),
+                    .with_detail(format!(
+                        "ticket={}; command: {}",
+                        ticket.id, request.command
+                    )),
             );
         }
         LocalShellBackend::new()
@@ -344,29 +481,21 @@ impl SandboxShellBackend {
             .await
     }
 
-    /// Alias for [`Self::exec_unsandboxed`].
-    pub async fn exec_escalated(
-        &self,
-        request: ShellExecRequest,
-        cancel: CancellationToken,
-        on_output: ShellOutputSink<'_>,
-    ) -> Result<ShellExecOutput, String> {
-        self.exec_unsandboxed(request, cancel, on_output).await
-    }
-
-    /// Dispatch one command either to the sandbox or to the explicit
-    /// single-command unsandboxed path based on the approval outcome.
+    /// Dispatch one command either inside the sandbox (`None`) or via an
+    /// explicit single-use unsandboxed escalation ticket (`Some(ticket)`).
     pub async fn exec_with_escalation(
         &self,
         request: ShellExecRequest,
-        escalate: bool,
+        ticket: Option<EscalationTicket>,
         cancel: CancellationToken,
         on_output: ShellOutputSink<'_>,
     ) -> Result<ShellExecOutput, String> {
-        if escalate {
-            self.exec_unsandboxed(request, cancel, on_output).await
-        } else {
-            self.exec(request, cancel, on_output).await
+        match ticket {
+            Some(ticket) => {
+                self.exec_unsandboxed_once(ticket, request, cancel, on_output)
+                    .await
+            }
+            None => self.exec(request, cancel, on_output).await,
         }
     }
 }

@@ -1456,7 +1456,12 @@ impl SandboxDriver for DockerDriver {
                 .map_err(|err| SandboxError::execution(err.to_string()))?;
             let id = NEXT_APPLY_TEMP.fetch_add(1, Ordering::Relaxed);
             let temp = parent.join(format!(".loom-write-{}-{id}.tmp", std::process::id()));
-            if let Err(err) = std::fs::write(&temp, bytes) {
+            let write_result = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)
+                .and_then(|mut file| std::io::Write::write_all(&mut file, bytes));
+            if let Err(err) = write_result {
                 let _ = std::fs::remove_file(&temp);
                 return Err(SandboxError::execution(format!(
                     "write {}: {err}",
@@ -1476,7 +1481,7 @@ impl SandboxDriver for DockerDriver {
             .parent()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| CONTAINER_WORKSPACE.to_string());
-        let script = r#"p="$2"; case "$p" in /*) ;; *) exit 43;; esac; rest="${p#/}"; cur=""; while [ -n "$rest" ]; do case "$rest" in */*) part="${rest%%/*}"; rest="${rest#*/}";; *) part="$rest"; rest="";; esac; [ -n "$part" ] || continue; cur="$cur/$part"; if [ -L "$cur" ]; then exit 42; fi; done; [ -d "$p" ] && exit 42; mkdir -p -- "$1" || exit 1; tmp=$(mktemp "$2.loom-tmp-XXXXXX") || exit 1; trap 'rm -f -- "$tmp"' EXIT; cat > "$tmp" || exit 1; mv -f -- "$tmp" "$2" || exit 1; trap - EXIT"#;
+        let script = r#"p="$2"; case "$p" in /*) ;; *) exit 43;; esac; rest="${p#/}"; cur=""; while [ -n "$rest" ]; do case "$rest" in */*) part="${rest%%/*}"; rest="${rest#*/}";; *) part="$rest"; rest="";; esac; [ -n "$part" ] || continue; [ "$part" = ".." ] && exit 42; cur="$cur/$part"; if [ -L "$cur" ]; then exit 42; fi; done; [ -d "$p" ] && exit 42; mkdir -p -- "$1" || exit 1; tmp=$(mktemp "$2.loom-tmp-XXXXXX") || exit 1; trap 'rm -f -- "$tmp"' EXIT; cat > "$tmp" || exit 1; mv -f -- "$tmp" "$2" || exit 1; trap - EXIT"#;
         let mut child = Command::new(&self.docker_bin)
             .arg("exec")
             .arg("-i")

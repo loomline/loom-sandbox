@@ -814,6 +814,7 @@ async fn escalated_single_command_runs_on_host_outside_sandbox_scope() {
     let state = workspace();
     let driver: Arc<dyn SandboxDriver> = Arc::new(MockDriver::new());
     let audit = Arc::new(AuditLog::new(state.path(), "escalation-exec"));
+    let stats = Arc::new(SandboxStats::new());
     let shell = Arc::new(
         SandboxShellBackend::with_session_id(
             driver,
@@ -821,38 +822,31 @@ async fn escalated_single_command_runs_on_host_outside_sandbox_scope() {
             "escalation-exec",
         )
         .with_audit(Arc::clone(&audit))
-        .with_stats(Arc::new(SandboxStats::new())),
+        .with_stats(Arc::clone(&stats)),
     );
     let cancel = CancellationToken::new();
     fn sink(_stream: loom_tools::shell::ShellStream, _text: &str) {}
     let mut sink = sink;
 
+    let request = ShellExecRequest {
+        command: "pwd".into(),
+        workdir: outside.path().to_path_buf(),
+        timeout: None,
+    };
+
     // Sandboxed path rejects workdir outside the workspace scope.
     let err = shell
-        .exec(
-            ShellExecRequest {
-                command: "echo sandbox".into(),
-                workdir: outside.path().to_path_buf(),
-                timeout: None,
-            },
-            cancel.clone(),
-            &mut sink,
-        )
+        .exec(request.clone(), cancel.clone(), &mut sink)
         .await
         .unwrap_err();
     assert!(err.contains("[sandbox-denied:read]"), "{err}");
 
-    // Explicit single-command escalation executes on the host once.
+    // Explicit single-command escalation ticket executes on the host once.
+    let ticket = shell
+        .approve_escalation_once(&request, "UNSANDBOXED user approved once")
+        .unwrap();
     let output = shell
-        .exec_escalated(
-            ShellExecRequest {
-                command: "pwd".into(),
-                workdir: outside.path().to_path_buf(),
-                timeout: None,
-            },
-            cancel.clone(),
-            &mut sink,
-        )
+        .exec_unsandboxed_once(ticket, request.clone(), cancel.clone(), &mut sink)
         .await
         .unwrap();
     match output {
@@ -865,11 +859,126 @@ async fn escalated_single_command_runs_on_host_outside_sandbox_scope() {
         }
         other => panic!("unexpected outcome: {other:?}"),
     }
+
+    // Subsequent commands without a ticket remain sandboxed.
+    let err = shell
+        .exec_with_escalation(request, None, cancel, &mut sink)
+        .await
+        .unwrap_err();
+    assert!(err.contains("[sandbox-denied:read]"), "{err}");
+
     let records = audit.read_all().unwrap();
+    assert!(
+        records
+            .iter()
+            .any(|r| r.event == "escalation_approved_once" && r.kind.is_some()),
+        "{records:?}"
+    );
     assert!(
         records
             .iter()
             .any(|r| r.event == "escalation_executed" && r.kind.is_some()),
         "{records:?}"
     );
+}
+
+#[tokio::test]
+async fn escalation_ticket_fails_closed_on_missing_marker_mismatch_and_wrong_backend() {
+    let ws = workspace();
+    let outside = workspace();
+    let other_dir = workspace();
+    let state = workspace();
+    let driver: Arc<dyn SandboxDriver> = Arc::new(MockDriver::new());
+    let audit = Arc::new(AuditLog::new(state.path(), "escalation-guards"));
+    let stats = Arc::new(SandboxStats::new());
+    let shell = Arc::new(
+        SandboxShellBackend::with_session_id(
+            Arc::clone(&driver),
+            SandboxPolicy::workspace_default(ws.path()),
+            "escalation-guards",
+        )
+        .with_audit(Arc::clone(&audit))
+        .with_stats(Arc::clone(&stats)),
+    );
+    let other_shell = Arc::new(SandboxShellBackend::with_session_id(
+        driver,
+        SandboxPolicy::workspace_default(ws.path()),
+        "escalation-guards",
+    ));
+    let cancel = CancellationToken::new();
+    fn sink(_stream: loom_tools::shell::ShellStream, _text: &str) {}
+    let mut sink = sink;
+
+    let req = ShellExecRequest {
+        command: "pwd".into(),
+        workdir: outside.path().to_path_buf(),
+        timeout: None,
+    };
+
+    // Missing UNSANDBOXED marker fails closed.
+    let err = shell
+        .approve_escalation_once(&req, "ordinary approval")
+        .unwrap_err();
+    assert!(err.contains("[sandbox-denied:escalation]"), "{err}");
+    assert_eq!(stats.other(), 1);
+
+    // Mismatched command fails closed and burns the ticket.
+    let ticket = shell
+        .approve_escalation_once(&req, "UNSANDBOXED once")
+        .unwrap();
+    let wrong_cmd = ShellExecRequest {
+        command: "id".into(),
+        workdir: outside.path().to_path_buf(),
+        timeout: None,
+    };
+    let err = shell
+        .exec_unsandboxed_once(ticket, wrong_cmd, cancel.clone(), &mut sink)
+        .await
+        .unwrap_err();
+    assert!(err.contains("[sandbox-denied:escalation]"), "{err}");
+    assert_eq!(stats.other(), 2);
+
+    // Mismatched workdir fails closed and burns the ticket.
+    let ticket = shell
+        .approve_escalation_once(&req, "UNSANDBOXED once")
+        .unwrap();
+    let wrong_dir = ShellExecRequest {
+        command: "pwd".into(),
+        workdir: other_dir.path().to_path_buf(),
+        timeout: None,
+    };
+    let err = shell
+        .exec_unsandboxed_once(ticket, wrong_dir, cancel.clone(), &mut sink)
+        .await
+        .unwrap_err();
+    assert!(err.contains("[sandbox-denied:escalation]"), "{err}");
+    assert_eq!(stats.other(), 3);
+
+    // Ticket issued for one backend instance is rejected by another, even with
+    // the same session id.
+    let ticket = other_shell
+        .approve_escalation_once(&req, "UNSANDBOXED once")
+        .unwrap();
+    let err = shell
+        .exec_unsandboxed_once(ticket, req.clone(), cancel.clone(), &mut sink)
+        .await
+        .unwrap_err();
+    assert!(err.contains("[sandbox-denied:escalation]"), "{err}");
+    assert_eq!(stats.other(), 4);
+
+    // exec_with_escalation(Some(ticket)) runs the approved command once.
+    let ticket = shell
+        .approve_escalation_once(&req, "UNSANDBOXED once")
+        .unwrap();
+    let output = shell
+        .exec_with_escalation(req, Some(ticket), cancel, &mut sink)
+        .await
+        .unwrap();
+    assert!(matches!(
+        output,
+        ShellExecOutput::Exited {
+            exit_code: Some(0),
+            ..
+        }
+    ));
 }

@@ -27,7 +27,6 @@ impl NativeOsDriver {
         {
             Self {
                 seatbelt: self.seatbelt.with_state_dir(state_dir),
-                ..self
             }
         }
         #[cfg(not(target_os = "macos"))]
@@ -42,7 +41,6 @@ impl NativeOsDriver {
         {
             Self {
                 seatbelt: self.seatbelt.with_interactive(interactive),
-                ..self
             }
         }
         #[cfg(not(target_os = "macos"))]
@@ -60,7 +58,6 @@ impl NativeOsDriver {
         {
             Self {
                 seatbelt: self.seatbelt.with_approval_broker(broker),
-                ..self
             }
         }
         #[cfg(not(target_os = "macos"))]

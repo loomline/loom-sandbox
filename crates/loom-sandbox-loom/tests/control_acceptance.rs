@@ -840,3 +840,138 @@ async fn failed_rebuild_and_rollback_leaves_shared_handle_empty() {
     assert!(err.contains("prepare exploded"), "{err}");
     let _ = session.destroy().await;
 }
+
+#[tokio::test]
+async fn rebuild_rollback_and_reprepare_keep_denial_observer_registered() {
+    use loom_sandbox_core::{
+        DenialObserver, DenyKind, ExecEvent, ExecOutcome, ExecSpec, SandboxError, SandboxHandle,
+    };
+
+    struct ObservingDriver {
+        observers: std::sync::Mutex<std::collections::HashMap<String, Arc<dyn DenialObserver>>>,
+        fail_next_prepare: std::sync::atomic::AtomicBool,
+    }
+
+    impl ObservingDriver {
+        fn emit_network_denial(&self, session_id: &str) {
+            if let Some(observer) = self.observers.lock().unwrap().get(session_id).cloned() {
+                observer.on_denial(DenyKind::Network, "blocked.example", "proxy denied");
+            }
+        }
+    }
+
+    #[async_trait]
+    impl SandboxDriver for ObservingDriver {
+        fn name(&self) -> &'static str {
+            "observing"
+        }
+        async fn probe(&self) -> Result<(), SandboxError> {
+            Ok(())
+        }
+        async fn prepare_session(
+            &self,
+            session_id: &str,
+            _policy: &SandboxPolicy,
+        ) -> Result<SandboxHandle, SandboxError> {
+            if self
+                .fail_next_prepare
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(SandboxError::execution("transient prepare failure"));
+            }
+            Ok(SandboxHandle {
+                session_id: session_id.to_string(),
+                driver_name: self.name().to_string(),
+            })
+        }
+        async fn exec(
+            &self,
+            _handle: &SandboxHandle,
+            _spec: ExecSpec,
+            _cancel: loom_core::CancellationToken,
+            _on_output: &mut (dyn FnMut(ExecEvent) + Send),
+        ) -> Result<ExecOutcome, SandboxError> {
+            Ok(ExecOutcome::exited(Some(0)))
+        }
+        async fn set_network_allowlist(
+            &self,
+            _handle: &SandboxHandle,
+            _domains: &[String],
+        ) -> Result<(), SandboxError> {
+            Ok(())
+        }
+        fn set_denial_observer(&self, session_id: &str, observer: Arc<dyn DenialObserver>) {
+            self.observers
+                .lock()
+                .unwrap()
+                .insert(session_id.to_string(), observer);
+        }
+        async fn destroy(&self, handle: &SandboxHandle) -> Result<(), SandboxError> {
+            // Mirror SeatbeltDriver/BubblewrapDriver cleanup on destroy.
+            self.observers.lock().unwrap().remove(&handle.session_id);
+            Ok(())
+        }
+    }
+
+    let ws = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let driver = Arc::new(ObservingDriver {
+        observers: std::sync::Mutex::new(std::collections::HashMap::new()),
+        fail_next_prepare: std::sync::atomic::AtomicBool::new(false),
+    });
+    let session = SandboxSession::start(
+        driver.clone(),
+        SandboxPolicy::workspace_default(ws.path()),
+        state.path(),
+        "observer-rebuild",
+    )
+    .await
+    .unwrap();
+
+    // Promoting Deny -> Allowlist destroys and rebuilds the session.
+    session
+        .control()
+        .execute("net allow example.com")
+        .await
+        .unwrap();
+    driver.emit_network_denial("observer-rebuild");
+    assert_eq!(session.stats().network(), 1);
+    assert!(
+        session.footer_descriptor().text.contains("net:1"),
+        "{}",
+        session.footer_descriptor().text
+    );
+
+    // Failed rebuild triggers destroy + restore_policy_session rollback.
+    driver
+        .fail_next_prepare
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        session
+            .control()
+            .execute("mode ro --confirm")
+            .await
+            .is_err()
+    );
+    driver.emit_network_denial("observer-rebuild");
+    assert_eq!(session.stats().network(), 2);
+    assert!(
+        session.footer_descriptor().text.contains("net:2"),
+        "{}",
+        session.footer_descriptor().text
+    );
+
+    // Explicit shell destroy followed by lazy prepare re-registers observer.
+    let shell = session.shell_backend();
+    shell.destroy().await.unwrap();
+    shell.prepare().await.unwrap();
+    driver.emit_network_denial("observer-rebuild");
+    assert_eq!(session.stats().network(), 3);
+    assert!(
+        session.footer_descriptor().text.contains("net:3"),
+        "{}",
+        session.footer_descriptor().text
+    );
+
+    session.destroy().await.unwrap();
+}

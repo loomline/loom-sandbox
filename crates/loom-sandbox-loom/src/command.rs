@@ -301,6 +301,10 @@ impl SandboxControl {
     }
 
     async fn restore_policy_session(&self, session_id: &str, old_policy: &SandboxPolicy) {
+        self.driver.set_denial_observer(
+            session_id,
+            Arc::clone(&self.stats) as Arc<dyn loom_sandbox_core::DenialObserver>,
+        );
         match self.driver.prepare_session(session_id, old_policy).await {
             Ok(restored) => {
                 self.handle.set(Some(restored.clone()));
@@ -313,12 +317,20 @@ impl SandboxControl {
     }
 
     async fn rebuild_session(&self, new_policy: SandboxPolicy) -> Result<(), LoomError> {
+        let _guard = self.handle.lock_lifecycle().await;
         let old_policy = self.policy.snapshot();
         if let Some(handle) = self.session_handle() {
             self.driver
                 .destroy(&handle)
                 .await
                 .map_err(|err| LoomError::new(ErrorKind::Internal, err.to_string()))?;
+            self.handle.set(None);
+            // Re-register the observer after destroy so rebuilt proxies keep
+            // reporting network denials to SandboxStats.
+            self.driver.set_denial_observer(
+                &handle.session_id,
+                Arc::clone(&self.stats) as Arc<dyn loom_sandbox_core::DenialObserver>,
+            );
             match self
                 .driver
                 .prepare_session(&handle.session_id, &new_policy)
@@ -328,6 +340,7 @@ impl SandboxControl {
                     self.handle.set(Some(new_handle.clone()));
                     if let Err(err) = self.reapply_domains(&new_handle).await {
                         let _ = self.driver.destroy(&new_handle).await;
+                        self.handle.set(None);
                         self.restore_policy_session(&handle.session_id, &old_policy)
                             .await;
                         return Err(err);

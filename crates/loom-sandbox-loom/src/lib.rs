@@ -28,7 +28,7 @@ pub use permission::{
 };
 pub use sandbox_fs::SandboxFsBackend;
 pub use sandbox_search::SandboxSearchBackend;
-pub use sandbox_shell::{SandboxShellBackend, SharedHandle, default_policy};
+pub use sandbox_shell::{EscalationTicket, SandboxShellBackend, SharedHandle, default_policy};
 pub use session::SandboxSession;
 pub use stats::SandboxStats;
 pub use task::{SandboxTaskBackend, SandboxTaskPayload};
