@@ -2,10 +2,15 @@
 //! `bubblewrap`, and fail-closed stubs for unsupported platforms.
 
 pub mod linux;
+pub mod mount_registry;
 pub mod process;
 pub mod seatbelt;
 
-pub use linux::{BubblewrapDriver, build_bwrap_args};
+pub use linux::{BubblewrapDriver, BwrapPlan, build_bwrap_args, plan_bwrap};
+pub use mount_registry::{
+    FileIdentity, MountCleanupGuard, SyntheticMountTarget, SyntheticMountTargetKind,
+    default_registry_root,
+};
 pub use seatbelt::{SeatbeltDriver, build_seatbelt_profile, profile_for_policy};
 
 /// Platform-selected native OS driver.

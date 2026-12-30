@@ -1,20 +1,33 @@
 //! Linux bubblewrap (`bwrap`) driver with namespace isolation and path masks.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use loom_core::CancellationToken;
 use loom_sandbox_core::{
-    DenialObserver, ExecEvent, ExecOutcome, ExecSpec, NetworkPolicy, SandboxDriver, SandboxError,
-    SandboxHandle, SandboxMode, SandboxPolicy, WorkspaceMountMode, effective_timeout,
+    DenialObserver, DenyKind, ExecEvent, ExecOutcome, ExecSpec, NetworkPolicy, SandboxDriver,
+    SandboxError, SandboxHandle, SandboxMode, SandboxPolicy, WorkspaceMountMode, effective_timeout,
     prefix_contains, wildcard_matching_entries,
 };
 
+use crate::mount_registry::{
+    SyntheticMountTarget, SyntheticMountTargetKind, acquire_synthetic_targets,
+    default_registry_root, ensure_registry_root,
+};
 use crate::process::{
     SpawnedCommand, canonicalize_preserving_final, canonicalize_with_missing, run_command,
 };
+
+/// Result of planning a `bwrap` invocation before creating synthetic host
+/// placeholders or spawning the child process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BwrapPlan {
+    pub args: Vec<String>,
+    pub synthetic_targets: Vec<SyntheticMountTarget>,
+    pub protects_registry_root: bool,
+}
 
 struct BwrapSession {
     policy: SandboxPolicy,
@@ -255,36 +268,48 @@ impl SandboxDriver for BubblewrapDriver {
             ))
         })?;
         let timeout = effective_timeout(&policy.limits, spec.timeout);
-        let command = if policy.mode == SandboxMode::DangerFullAccess {
-            SpawnedCommand {
-                program: "/bin/bash".into(),
-                args: vec!["-c".into(), spec.command],
-                workdir,
-                env,
-                timeout,
-                max_output_bytes: policy.limits.max_output_bytes,
-                max_cpu_seconds: policy.limits.max_cpu_seconds,
-                max_memory_bytes: policy.limits.max_memory_bytes,
-                max_pids: policy.limits.max_pids,
-            }
+        let (command, mount_guard) = if policy.mode == SandboxMode::DangerFullAccess {
+            (
+                SpawnedCommand {
+                    program: "/bin/bash".into(),
+                    args: vec!["-c".into(), spec.command],
+                    workdir,
+                    env,
+                    timeout,
+                    max_output_bytes: policy.limits.max_output_bytes,
+                    max_cpu_seconds: policy.limits.max_cpu_seconds,
+                    max_memory_bytes: policy.limits.max_memory_bytes,
+                    max_pids: policy.limits.max_pids,
+                },
+                None,
+            )
         } else {
             let bwrap = bwrap_path()
                 .ok_or_else(|| SandboxError::Unavailable("bwrap binary not found".into()))?;
-            let mut full_args = build_bwrap_args(&policy);
-            full_args.extend(["/bin/bash".to_string(), "-c".to_string(), spec.command]);
-            SpawnedCommand {
-                program: bwrap.to_string_lossy().into_owned(),
-                args: full_args,
-                workdir,
-                env,
-                timeout,
-                max_output_bytes: policy.limits.max_output_bytes,
-                max_cpu_seconds: policy.limits.max_cpu_seconds,
-                max_memory_bytes: policy.limits.max_memory_bytes,
-                max_pids: policy.limits.max_pids,
+            let registry_root = default_registry_root();
+            let plan = plan_bwrap(&policy, &registry_root)?;
+            if plan.protects_registry_root {
+                ensure_registry_root(&registry_root)?;
             }
+            let guard = acquire_synthetic_targets(&plan.synthetic_targets, &registry_root)?;
+            let mut full_args = plan.args;
+            full_args.extend(["/bin/bash".to_string(), "-c".to_string(), spec.command]);
+            (
+                SpawnedCommand {
+                    program: bwrap.to_string_lossy().into_owned(),
+                    args: full_args,
+                    workdir,
+                    env,
+                    timeout,
+                    max_output_bytes: policy.limits.max_output_bytes,
+                    max_cpu_seconds: policy.limits.max_cpu_seconds,
+                    max_memory_bytes: policy.limits.max_memory_bytes,
+                    max_pids: policy.limits.max_pids,
+                },
+                Some(guard),
+            )
         };
-        run_command(command, cancel, tracked_pids, on_output).await
+        run_command(command, cancel, tracked_pids, mount_guard, on_output).await
     }
 
     fn set_denial_observer(&self, session_id: &str, observer: Arc<dyn DenialObserver>) {
@@ -334,7 +359,19 @@ fn expand_deny_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 /// Build the `bwrap` argument list for `policy`.
+///
+/// Convenience wrapper over [`plan_bwrap`] using [`default_registry_root`].
+/// Prefer [`plan_bwrap`] when you need synthetic target metadata or error
+/// handling.
 pub fn build_bwrap_args(policy: &SandboxPolicy) -> Vec<String> {
+    plan_bwrap(policy, &default_registry_root())
+        .expect("invalid bwrap policy; use plan_bwrap to handle errors")
+        .args
+}
+
+/// Plan `bwrap` mount arguments and any synthetic placeholder targets needed
+/// under `WorkspaceWrite` mounts without mutating the host filesystem.
+pub fn plan_bwrap(policy: &SandboxPolicy, registry_root: &Path) -> Result<BwrapPlan, SandboxError> {
     let mut args: Vec<String> = vec![
         "--unshare-pid".into(),
         "--unshare-ipc".into(),
@@ -351,7 +388,11 @@ pub fn build_bwrap_args(policy: &SandboxPolicy) -> Vec<String> {
         args.push("--bind".into());
         args.push("/".into());
         args.push("/".into());
-        return args;
+        return Ok(BwrapPlan {
+            args,
+            synthetic_targets: Vec::new(),
+            protects_registry_root: false,
+        });
     }
     if !policy.network.allows_all() {
         args.push("--unshare-net".into());
@@ -395,10 +436,30 @@ pub fn build_bwrap_args(policy: &SandboxPolicy) -> Vec<String> {
         }
     }
 
+    let mut read_masked: Vec<PathBuf> = Vec::new();
+    let mut protects_registry_root = false;
+    if policy.mode == SandboxMode::WorkspaceWrite
+        && (prefix_contains(&policy.workspace_root, registry_root)
+            || policy
+                .extra_write_paths
+                .iter()
+                .any(|root| prefix_contains(root, registry_root)))
+    {
+        protects_registry_root = true;
+        let reg_str = registry_root.to_string_lossy().into_owned();
+        args.push("--perms".into());
+        args.push("555".into());
+        args.push("--tmpfs".into());
+        args.push(reg_str.clone());
+        args.push("--remount-ro".into());
+        args.push(reg_str);
+        read_masked.push(registry_root.to_path_buf());
+    }
+
     let mounted = |path: &Path| mounted_roots.iter().any(|root| prefix_contains(root, path));
 
-    // Mask denied read paths with an empty tmpfs (directories) or /dev/null (files).
-    let mut read_masked: Vec<PathBuf> = Vec::new();
+    // Mask denied read paths with a read-only empty tmpfs (directories) or
+    // /dev/null (files).
     for entry in &policy.deny_read_paths {
         let raw = entry.to_string_lossy();
         if raw.ends_with('*') {
@@ -421,8 +482,12 @@ pub fn build_bwrap_args(policy: &SandboxPolicy) -> Vec<String> {
             .any(|masked| prefix_contains(masked, path) || prefix_contains(path, masked))
     };
 
-    // Deny writes by read-only bind mounts on top of the writable workspace.
+    // Deny writes by read-only bind mounts or synthetic immutable placeholders
+    // on top of writable mounts.
     let mut write_masked: Vec<PathBuf> = Vec::new();
+    let mut synthetic_targets: Vec<SyntheticMountTarget> = Vec::new();
+    let mut synthetic_paths: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut synthetic_dirs: Vec<PathBuf> = Vec::new();
     let under_readonly_mask = |path: &Path, write_masked: &[PathBuf]| {
         read_masked
             .iter()
@@ -431,13 +496,18 @@ pub fn build_bwrap_args(policy: &SandboxPolicy) -> Vec<String> {
                 .iter()
                 .any(|masked| prefix_contains(masked, path))
     };
-    let mount_is_writable = |path: &Path| {
-        policy.mode == SandboxMode::WorkspaceWrite
-            && (prefix_contains(&policy.workspace_root, path)
-                || policy
-                    .extra_write_paths
-                    .iter()
-                    .any(|root| prefix_contains(root, path)))
+    let writable_root_for = |path: &Path| -> Option<PathBuf> {
+        if policy.mode != SandboxMode::WorkspaceWrite {
+            return None;
+        }
+        if prefix_contains(&policy.workspace_root, path) {
+            return Some(policy.workspace_root.clone());
+        }
+        policy
+            .extra_write_paths
+            .iter()
+            .find(|root| prefix_contains(root, path))
+            .cloned()
     };
     for entry in &policy.deny_write_paths {
         let raw = entry.to_string_lossy();
@@ -463,6 +533,44 @@ pub fn build_bwrap_args(policy: &SandboxPolicy) -> Vec<String> {
         if !mounted(entry) || already_read_masked(entry) {
             continue;
         }
+        if let Some(root) = writable_root_for(entry)
+            && let Some((missing, is_intermediate)) = first_missing_component(&root, entry)?
+        {
+            if under_readonly_mask(&missing, &write_masked)
+                || already_read_masked(&missing)
+                || synthetic_paths.contains(&missing)
+                || synthetic_dirs
+                    .iter()
+                    .any(|dir| prefix_contains(dir, &missing))
+            {
+                continue;
+            }
+            let kind = classify_synthetic_target(&missing, is_intermediate);
+            let dest = missing.to_string_lossy().into_owned();
+            match kind {
+                SyntheticMountTargetKind::EmptyDirectory => {
+                    args.push("--perms".into());
+                    args.push("555".into());
+                    args.push("--tmpfs".into());
+                    args.push(dest.clone());
+                    args.push("--remount-ro".into());
+                    args.push(dest);
+                    synthetic_dirs.push(missing.clone());
+                }
+                SyntheticMountTargetKind::EmptyFile => {
+                    args.push("--ro-bind".into());
+                    args.push("/dev/null".into());
+                    args.push(dest);
+                }
+            }
+            synthetic_paths.insert(missing.clone());
+            synthetic_targets.push(SyntheticMountTarget {
+                path: missing,
+                kind,
+                preserves_pre_existing: None,
+            });
+            continue;
+        }
         if std::fs::symlink_metadata(entry).is_ok_and(|meta| meta.file_type().is_symlink()) {
             // Never use a workspace symlink as a bind source: bwrap would
             // follow it and expose the target read-only inside the sandbox.
@@ -475,23 +583,6 @@ pub fn build_bwrap_args(policy: &SandboxPolicy) -> Vec<String> {
             args.push(raw.clone().into_owned());
             args.push(raw.into_owned());
             write_masked.push(entry.clone());
-        } else if !under_readonly_mask(entry, &write_masked)
-            && entry
-                .parent()
-                .is_some_and(|parent| mounted(parent) && parent.exists())
-        {
-            if mount_is_writable(entry) {
-                // Bind /dev/null at the missing path so the sandboxed process cannot
-                // create it (for example `.git`, `.loom`).
-                args.push("--ro-bind".into());
-                args.push("/dev/null".into());
-                args.push(raw.into_owned());
-                write_masked.push(entry.clone());
-            } else {
-                // Read-only (or read-only extra) mounts cannot create the path,
-                // and bwrap cannot install a mask mount point under a read-only
-                // bind, so there is nothing to add here.
-            }
         }
     }
     // Protect nested repository/workflow directories too when the root entry
@@ -523,7 +614,66 @@ pub fn build_bwrap_args(policy: &SandboxPolicy) -> Vec<String> {
             }
         }
     }
-    args
+    Ok(BwrapPlan {
+        args,
+        synthetic_targets,
+        protects_registry_root,
+    })
+}
+
+/// Walk components of `target` beneath a writable mount `root`.
+/// Fails closed if any strict ancestor is a symlink, and returns the first
+/// missing component along with whether it is an intermediate ancestor.
+fn first_missing_component(
+    root: &Path,
+    target: &Path,
+) -> Result<Option<(PathBuf, bool)>, SandboxError> {
+    let Ok(rel) = target.strip_prefix(root) else {
+        return Ok(None);
+    };
+    let parts: Vec<_> = rel.components().collect();
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    let mut cur = root.to_path_buf();
+    for (idx, part) in parts.iter().enumerate() {
+        let is_last = idx + 1 == parts.len();
+        cur.push(part.as_os_str());
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() && !is_last {
+                    return Err(SandboxError::denied(
+                        DenyKind::Write,
+                        cur.display().to_string(),
+                        "writable ancestor traverses a symlink",
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Some((cur, !is_last)));
+            }
+            Err(err) => {
+                return Err(SandboxError::execution(format!(
+                    "inspect {} for bwrap plan: {err}",
+                    cur.display()
+                )));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn classify_synthetic_target(path: &Path, is_intermediate: bool) -> SyntheticMountTargetKind {
+    if is_intermediate {
+        return SyntheticMountTargetKind::EmptyDirectory;
+    }
+    if matches!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some(".git" | ".loom")
+    ) {
+        return SyntheticMountTargetKind::EmptyDirectory;
+    }
+    SyntheticMountTargetKind::EmptyFile
 }
 
 fn nested_protected_dirs(root: &Path, name: &str) -> Vec<PathBuf> {
@@ -563,8 +713,11 @@ fn push_read_mask(args: &mut Vec<String>, path: &Path) {
         .map(|meta| meta.is_dir())
         .unwrap_or(false);
     if is_dir {
+        let dest = path.to_string_lossy().into_owned();
         args.push("--tmpfs".into());
-        args.push(path.to_string_lossy().into_owned());
+        args.push(dest.clone());
+        args.push("--remount-ro".into());
+        args.push(dest);
     } else {
         args.push("--ro-bind".into());
         args.push("/dev/null".into());
@@ -601,7 +754,7 @@ mod tests {
         let args = build_bwrap_args(&policy);
         assert!(
             args.join(" ")
-                .contains(&format!("--tmpfs {}", dir.display())),
+                .contains(&format!("--tmpfs {0} --remount-ro {0}", dir.display())),
             "{args:?}"
         );
     }
@@ -627,10 +780,10 @@ mod tests {
         );
         assert!(
             joined.contains(&format!(
-                "--ro-bind /dev/null {}",
+                "--perms 555 --tmpfs {0} --remount-ro {0}",
                 ws.path().join(".loom").display()
             )),
-            "missing .loom must be non-creatable: {joined}"
+            "missing .loom must be planned as read-only EmptyDirectory: {joined}"
         );
         assert!(
             joined.contains(&format!(
@@ -680,7 +833,10 @@ mod tests {
         let args = build_bwrap_args(&policy);
         let joined = args.join(" ");
         assert!(
-            joined.contains(&format!("--tmpfs {}", secret_dir.display())),
+            joined.contains(&format!(
+                "--tmpfs {0} --remount-ro {0}",
+                secret_dir.display()
+            )),
             "{joined}"
         );
         assert!(
@@ -778,5 +934,108 @@ mod tests {
         let args = build_bwrap_args(&policy);
         let joined = args.join(" ");
         assert!(joined.contains("--bind / /"), "{joined}");
+    }
+
+    #[test]
+    fn plan_bwrap_classifies_missing_targets_and_intermediate_ancestors() {
+        let ws = tempfile::tempdir().unwrap();
+        let reg = tempfile::tempdir().unwrap();
+        let nested_missing = ws.path().join("missing-parent/child/secret.key");
+        let generic_leaf = ws.path().join("token.txt");
+        let policy = SandboxPolicy::workspace_default(ws.path())
+            .with_deny_write_path(nested_missing)
+            .with_deny_write_path(generic_leaf.clone());
+        let plan = plan_bwrap(&policy, reg.path()).unwrap();
+        let joined = plan.args.join(" ");
+
+        for dir in [
+            ws.path().join(".git"),
+            ws.path().join(".loom"),
+            ws.path().join("missing-parent"),
+        ] {
+            assert!(
+                plan.synthetic_targets.iter().any(|t| {
+                    t.path == dir && t.kind == SyntheticMountTargetKind::EmptyDirectory
+                }),
+                "expected EmptyDirectory for {}: {:?}",
+                dir.display(),
+                plan.synthetic_targets
+            );
+            assert!(
+                joined.contains(&format!(
+                    "--perms 555 --tmpfs {0} --remount-ro {0}",
+                    dir.display()
+                )),
+                "{joined}"
+            );
+        }
+        assert!(
+            plan.synthetic_targets
+                .iter()
+                .any(|t| t.path == generic_leaf && t.kind == SyntheticMountTargetKind::EmptyFile),
+            "expected EmptyFile for {}: {:?}",
+            generic_leaf.display(),
+            plan.synthetic_targets
+        );
+        assert!(
+            joined.contains(&format!("--ro-bind /dev/null {}", generic_leaf.display())),
+            "{joined}"
+        );
+        assert!(
+            !plan
+                .synthetic_targets
+                .iter()
+                .any(|t| t.path.ends_with("secret.key")),
+            "must stop at first missing ancestor: {:?}",
+            plan.synthetic_targets
+        );
+        assert!(!plan.protects_registry_root);
+    }
+
+    #[test]
+    fn plan_bwrap_read_only_emits_no_synthetic_targets() {
+        let ws = tempfile::tempdir().unwrap();
+        let reg = tempfile::tempdir().unwrap();
+        let policy = SandboxPolicy::read_only(ws.path())
+            .with_deny_write_path(ws.path().join("missing/dir/file"));
+        let plan = plan_bwrap(&policy, reg.path()).unwrap();
+        assert!(
+            plan.synthetic_targets.is_empty(),
+            "{:?}",
+            plan.synthetic_targets
+        );
+        assert!(!plan.protects_registry_root);
+    }
+
+    #[test]
+    fn plan_bwrap_rejects_symlinked_writable_ancestor() {
+        let ws = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let reg = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), ws.path().join("linked")).unwrap();
+        let policy = SandboxPolicy::workspace_default(ws.path())
+            .with_deny_write_path(ws.path().join("linked/secret.txt"));
+        let err = plan_bwrap(&policy, reg.path()).unwrap_err();
+        assert!(
+            err.to_string().contains("[sandbox-denied:write]"),
+            "symlinked writable ancestor must fail closed: {err}"
+        );
+    }
+
+    #[test]
+    fn plan_bwrap_protects_registry_root_inside_writable_mount() {
+        let ws = tempfile::tempdir().unwrap();
+        let reg = ws.path().join("registry");
+        let policy = SandboxPolicy::workspace_default(ws.path());
+        let plan = plan_bwrap(&policy, &reg).unwrap();
+        assert!(plan.protects_registry_root);
+        let joined = plan.args.join(" ");
+        assert!(
+            joined.contains(&format!(
+                "--perms 555 --tmpfs {0} --remount-ro {0}",
+                reg.display()
+            )),
+            "registry root under writable mount must be masked read-only: {joined}"
+        );
     }
 }

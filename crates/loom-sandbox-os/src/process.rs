@@ -11,6 +11,8 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
+use crate::mount_registry::MountCleanupGuard;
+
 pub(crate) struct SpawnedCommand {
     pub program: String,
     pub args: Vec<String>,
@@ -27,8 +29,12 @@ pub(crate) async fn run_command(
     spec: SpawnedCommand,
     cancel: CancellationToken,
     tracked_pids: Arc<Mutex<Vec<u32>>>,
+    mount_guard: Option<MountCleanupGuard>,
     on_output: &mut (dyn FnMut(ExecEvent) + Send),
 ) -> Result<ExecOutcome, SandboxError> {
+    // Declare mount cleanup before KillGuard/TrackerGuard so Rust drops
+    // kill_group BEFORE releasing synthetic mount targets even on cancel/drop.
+    let _mount_guard = mount_guard;
     let mut cmd = Command::new(&spec.program);
     cmd.args(&spec.args);
     cmd.current_dir(&spec.workdir);
@@ -231,6 +237,9 @@ pub(crate) async fn run_command(
         // (They own the pipes and terminate when the group is gone.)
         kill_group(pid);
     }
+    if let Some(guard) = &_mount_guard {
+        guard.cleanup_now();
+    }
     if let Some(error) = wait_error {
         kill_guard.armed = false;
         return Err(SandboxError::execution(format!(
@@ -405,6 +414,7 @@ mod tests {
             spec,
             loom_core::CancellationToken::new(),
             Arc::new(Mutex::new(Vec::new())),
+            None,
             &mut sink,
         )
         .await
@@ -430,6 +440,7 @@ mod tests {
             spec,
             loom_core::CancellationToken::new(),
             Arc::new(Mutex::new(Vec::new())),
+            None,
             &mut sink,
         )
         .await

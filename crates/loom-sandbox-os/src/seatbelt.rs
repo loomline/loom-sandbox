@@ -345,7 +345,7 @@ impl SandboxDriver for SeatbeltDriver {
                 max_pids: session_policy.limits.max_pids,
             }
         };
-        run_command(command, cancel, tracked_pids, on_output).await
+        run_command(command, cancel, tracked_pids, None, on_output).await
     }
 
     async fn set_network_allowlist(

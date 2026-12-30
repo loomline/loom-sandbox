@@ -253,3 +253,52 @@ async fn bwrap_allowlist_fails_closed_without_proxy_bridge() {
         "{err}"
     );
 }
+
+#[tokio::test]
+async fn bwrap_cleans_up_synthetic_targets_for_missing_deny_write_paths() {
+    let driver = BubblewrapDriver::new();
+    if !probe_or_skip(&driver).await {
+        return;
+    }
+    let ws = tempfile::tempdir().unwrap();
+    let nested_missing = ws.path().join("missing-parent/child/secret.key");
+    let generic_leaf = ws.path().join("token.txt");
+    let policy = SandboxPolicy::workspace_default(ws.path())
+        .with_deny_write_path(nested_missing.clone())
+        .with_deny_write_path(generic_leaf.clone());
+    let handle = driver
+        .prepare_session("bwrap-synthetic-cleanup", &policy)
+        .await
+        .unwrap();
+
+    for cmd in [
+        "touch .git/HEAD",
+        "mkdir -p .git/hooks",
+        "touch .loom/state.json",
+        "mkdir -p missing-parent/child",
+        "touch token.txt",
+    ] {
+        let out = run(&driver, &handle, cmd).await;
+        assert_ne!(
+            out.exit_code,
+            Some(0),
+            "missing denied path must stay immutable inside bwrap for `{cmd}`: stdout={} stderr={}",
+            out.stdout,
+            out.stderr
+        );
+    }
+
+    driver.destroy(&handle).await.unwrap();
+    for path in [
+        ws.path().join(".git"),
+        ws.path().join(".loom"),
+        ws.path().join("missing-parent"),
+        generic_leaf,
+    ] {
+        assert!(
+            !path.exists(),
+            "synthetic placeholder leaked on host after bwrap exit: {}",
+            path.display()
+        );
+    }
+}
