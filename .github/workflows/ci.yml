@@ -34,7 +34,17 @@ jobs:
           docker pull debian:bookworm-slim
       - name: Format
         working-directory: loom-sandbox
-        run: cargo fmt --all -- --check
+        # Per-package so path dependencies inside the sibling loom-harness
+        # checkout (whose formatting is not ours to enforce) are not checked.
+        run: >-
+          cargo fmt
+          -p loom-sandbox-core
+          -p loom-sandbox-proxy
+          -p loom-sandbox-os
+          -p loom-sandbox-container
+          -p loom-sandbox-loom
+          -p loom-sandbox-cli
+          -- --check
       - name: Clippy
         working-directory: loom-sandbox
         run: cargo clippy --workspace --all-targets -- -D warnings
