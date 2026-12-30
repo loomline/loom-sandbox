@@ -7,9 +7,11 @@
   1. **可复用库 crate**：对外暴露 `SandboxSession` 及 `ShellBackend`、`FsBackend`、`SearchBackend`、`TaskBackend`、`PermissionOverlay`、`RuntimeCommandHandler` 与 `UiDescriptor` 提供者，供 `loom-coding-agent`、`loom-embed` 和未来 `loom-node` 远程 daemon 直接复用。
   2. **薄 CLI（`loom-sandbox`）**：包装 `loom-coding-agent`，默认注入沙箱后端、权限 overlay 与 `/sandbox` 控制命令，开箱即用。
 - **不破坏 `loom-core` 权限与 TOCTOU 契约**：所有隔离均发生在 `Tool::execute` 之下的执行后端层，不通过 `before_tool_call` 改写 `command` 字符串，因此 `loom-policy` 规则匹配、危险命令启发式、`allow_always` 授权以及工具本身的 schema/diff/截断/超时渲染 100% 保持原样。**不修改 `loom-core::PermissionBroker` / `PermissionDecision`**；非工具类域名审批由 `loom-sandbox-proxy` 独立定义 `NetworkApprovalBroker` 并复用 harness 现有交互通道（`UserInputBroker` / `UiDocument`）。
-- **与 `loom-harness` 的配合边界**：
+- **与 `loom-harness` 的配合边界（面向所有衍生应用，不限于 `loom-coding-agent`）**：
   - 方案一前置能力（`FsBackend`/`ShellBackend`/`SearchBackend`/`TaskBackend`、`BaseToolsConfig`、`CodingHostOptions::with_tools_config/with_task_backend`、`/shell` 走 `shell_backend`、`PermissionOverlay`、`UiSlot::Footer`）已在 `loom-harness` 落地，可直接对接。
-  - S5 薄 CLI 注入入口（`loom-coding-agent` 侧通用的 `cli::run_with` / `LocalWorkspace` / `CodingHostOptions` 透传 `PermissionOverlay`、`ApprovalRecorder`、命令与 UI 描述符）在 `loom-sandbox` 完成独立实施后由 `loom-harness` 侧补齐；在此之前，S5 在 `loom-sandbox-cli` 内完成 CLI/配置解析、策略装配与基于 `loom-embed` / 适配层的完整测试验收。
+  - 面向所有 `loom-harness` 衍生应用（`loom-embed` 嵌入式应用、`loom-node` / `app-server` / ACP 宿主、以及 `loom-coding-agent` 薄 CLI）的通用可组合挂载契约在 `loom-sandbox` 完成仓库内闭环后由 `loom-harness` 侧补齐，包含两层：
+    - **Layer 3a（`loom-runtime`，不依赖 `loom-tools`）**：可叠加 `RuntimeHooks`（顺序 `PermissionOverlay` 管道 + `Deny` 短路、合并 `HostUiDescriptorsProvider`、追加 `CommandSpec`、逆序 `AsyncShutdownHook` + `Drop` 兜底）、`ApprovalRecorderWrapper` 装饰链、异步 `SessionContributor::attach(&SessionAttachContext { workspace, state_dir, session_id, parent_session_id, interactive, user_input_slot })`（含子会话/subagent 默认继承与 fail-closed）。
+    - **Layer 3b（`loom-embed`）& Layer 4（`loom-coding-agent`）**：在 `EmbeddingBuilder` 与 `CodingHostOptions` / `frontend::cli::run_with` / `LocalWorkspace` 暴露 `SessionContributor` 与执行后端装饰器（`&mut BaseToolsConfig`、`TaskBackend` 包装），使 `loom-sandbox-loom` 一次实现即可无缝接入所有衍生宿主。
 
 ---
 
@@ -72,7 +74,12 @@ pub struct SandboxPolicy {
   - 默认 `(deny default)`，仅开放系统只读库、workspace 读/写（按 `SandboxMode`）、显式排除 `.git`/`.loom` 写权限与敏感目录读权限；网络默认 `(deny network*)`，开启代理时仅允许 `(allow network-outbound (remote ip "localhost:<proxy_port>"))`。
 - **Linux `bubblewrap` (`bwrap`) + Landlock / seccomp**：
   - 使用 `bwrap --unshare-pid --unshare-ipc --unshare-uts --die-with-parent`，网络隔离走 `--unshare-net`（开启代理时经 Unix domain socket 桥接至宿主过滤代理）。
-  - 敏感路径（`~/.ssh` 等）直接以空 tmpfs 遮罩不可见；`.git` 与 `.loom` 以 `--ro-bind` 挂载防写逃逸。
+  - 敏感路径（`~/.ssh` 等）以 `--tmpfs <dir> --remount-ro <dir>` 遮罩不可见且只读；`.git` 与 `.loom` 以 `--ro-bind` 挂载防写逃逸。
+  - **Synthetic Mount Target 生命周期（`WorkspaceWrite` 下缺失路径的无残留保护）**：
+    - 规划与执行分离：`plan_bwrap(policy, &registry_root)` 产出 `args` 与 `Vec<SyntheticMountTarget>`（定位首个不存在的路径组件，并校验所有可写祖先禁止 symlink）。`.git`、`.loom` 与所有缺失中间祖先目录按 `EmptyDirectory`（`--perms 555 --tmpfs <dest> --remount-ro <dest>`），其余缺失叶子路径按 `EmptyFile`（`--ro-bind /dev/null <dest>`）；`ReadOnly` 模式不生成 synthetic target。
+    - 全局注册表与并发锁（`crates/loom-sandbox-os/src/mount_registry.rs`，Linux syscall 层 `#[cfg(target_os = "linux")]`，规划层跨平台可编译）：根目录 `<canonical(/tmp)>/loom-sandbox-bwrap-targets-<euid>/`（校验 `0700`、`uid == euid`、非 symlink），由 `lock` 文件 `flock` 保护获取与释放；采用路径 marker 目录（`<fnv1a64(path)>/<pid>-<unique_id>`）+ 对象 marker 目录（`object-<pdev>-<pino>-<dev>-<ino>/{name, <pid>-<unique_id>}`），使用 `<pid>-<unique_id>` 避免同宿主进程并发 `exec` 冲突，每个活跃租约持有 `File::lock()` 与 `parent_fd`/`leaf_fd`。
+    - 共同持有与最后退出清理：并发借用者发现 `object_dir` 有活跃租约时同样记 **`owned = true`（共同持有）**，由**最后一个释放租约的 owner** 经 `pinned parent_fd` 校验 `(dev, ino)` 仍为空对象后 `unlinkat`；仅当路径是沙箱启动前宿主已存在的真实空对象（`preserves_pre_existing`）时才记 `owned = false` 且永不删除。崩溃残留通过死 PID / `try_lock()` 识别 stale 接管清理；失败时预留 `rollback_fd` 逆序回滚。
+    - 进程退出后清理与注册表保护：`MountCleanupGuard` 挂在 `process.rs` 的子进程退出路径（先 `kill_group` + `wait()` 后清理，附 `Drop` 幂等兜底）；当 `registry_root` 位于 `workspace_root` 或 `extra_write_paths` 之下（如 `/tmp`）时，在可写 bind 之后追加只读遮罩防止沙箱内篡改 marker。
   - 无 `bwrap` 环境回退到 Landlock LSM + seccomp-bpf（同样 fail-closed，不支持则报错）。
 - **Windows**：
   - 优先支持 AppContainer / Restricted Token + Job Object；当策略要求完整文件系统遮罩或域名代理而本机不满足时，fail-closed 并提示切换 Docker / OpenSandbox 驱动。
