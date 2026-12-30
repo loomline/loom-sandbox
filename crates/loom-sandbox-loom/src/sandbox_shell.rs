@@ -12,24 +12,53 @@ use loom_sandbox_core::{
     SandboxHandle, SandboxPolicy, effective_timeout,
 };
 use loom_tools::shell::{
-    ShellBackend, ShellExecOutput, ShellExecRequest, ShellOutputSink, ShellStream,
+    LocalShellBackend, ShellBackend, ShellExecOutput, ShellExecRequest, ShellOutputSink,
+    ShellStream,
 };
-use tokio::sync::Mutex;
 
 use crate::path_policy::SharedPolicy;
 use crate::stats::SandboxStats;
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(0);
 
-struct SessionState {
-    handle: Option<SandboxHandle>,
+/// Shared handle slot used by both the shell backend and `/sandbox` control so
+/// rebuilds and failed rollbacks can never leave stale handles behind.
+#[derive(Debug, Clone, Default)]
+pub struct SharedHandle {
+    inner: Arc<std::sync::Mutex<Option<SandboxHandle>>>,
+}
+
+impl SharedHandle {
+    pub fn new(handle: Option<SandboxHandle>) -> Self {
+        Self {
+            inner: Arc::new(std::sync::Mutex::new(handle)),
+        }
+    }
+
+    pub fn get(&self) -> Option<SandboxHandle> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+
+    pub fn set(&self, handle: Option<SandboxHandle>) {
+        *self.inner.lock().unwrap_or_else(|err| err.into_inner()) = handle;
+    }
+
+    pub fn take(&self) -> Option<SandboxHandle> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take()
+    }
 }
 
 /// `ShellBackend` executing every command inside a sandbox driver session.
 pub struct SandboxShellBackend {
     driver: Arc<dyn SandboxDriver>,
     policy_store: SharedPolicy,
-    state: Mutex<SessionState>,
+    handle: SharedHandle,
     session_id: String,
     audit: Option<Arc<AuditLog>>,
     stats: Option<Arc<SandboxStats>>,
@@ -74,7 +103,7 @@ impl SandboxShellBackend {
         Self {
             driver,
             policy_store,
-            state: Mutex::new(SessionState { handle: None }),
+            handle: SharedHandle::new(None),
             session_id: session_id.into(),
             audit: None,
             stats: None,
@@ -85,13 +114,28 @@ impl SandboxShellBackend {
         self.policy_store.clone()
     }
 
+    /// Shared handle slot for `/sandbox` control synchronization.
+    pub fn handle_slot(&self) -> SharedHandle {
+        self.handle.clone()
+    }
+
     pub fn with_audit(mut self, audit: Arc<AuditLog>) -> Self {
         self.session_id = audit.session_id().to_string();
+        if let Some(stats) = &self.stats {
+            self.driver.set_denial_observer(
+                &self.session_id,
+                Arc::clone(stats) as Arc<dyn loom_sandbox_core::DenialObserver>,
+            );
+        }
         self.audit = Some(audit);
         self
     }
 
     pub fn with_stats(mut self, stats: Arc<SandboxStats>) -> Self {
+        self.driver.set_denial_observer(
+            &self.session_id,
+            Arc::clone(&stats) as Arc<dyn loom_sandbox_core::DenialObserver>,
+        );
         self.stats = Some(stats);
         self
     }
@@ -110,23 +154,38 @@ impl SandboxShellBackend {
 
     /// Eagerly prepare the underlying sandbox session and return its handle.
     pub async fn prepare(&self) -> Result<SandboxHandle, SandboxError> {
-        let mut state = self.state.lock().await;
-        if let Some(handle) = &state.handle {
-            return Ok(handle.clone());
+        if let Some(handle) = self.handle.get() {
+            return Ok(handle);
         }
         let policy = self.policy_store.snapshot();
         let handle = self
             .driver
             .prepare_session(&self.session_id, &policy)
             .await?;
-        state.handle = Some(handle.clone());
+        let existing = {
+            let mut slot = self
+                .handle
+                .inner
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            match slot.clone() {
+                Some(existing) => Some(existing),
+                None => {
+                    *slot = Some(handle.clone());
+                    None
+                }
+            }
+        };
+        if let Some(existing) = existing {
+            let _ = self.driver.destroy(&handle).await;
+            return Ok(existing);
+        }
         Ok(handle)
     }
 
     /// Destroy the underlying sandbox session, releasing resources.
     pub async fn destroy(&self) -> Result<(), SandboxError> {
-        let mut state = self.state.lock().await;
-        if let Some(handle) = state.handle.take() {
+        if let Some(handle) = self.handle.take() {
             self.driver.destroy(&handle).await?;
         }
         Ok(())
@@ -256,6 +315,59 @@ impl ShellBackend for SandboxShellBackend {
             exit_code: outcome.exit_code,
             signal: outcome.signal,
         })
+    }
+}
+
+impl SandboxShellBackend {
+    /// Execute a single command on the host outside the sandbox after the host
+    /// has obtained an explicit single-use `UNSANDBOXED` approval.
+    ///
+    /// This is the execution half of single-command escalation; callers must
+    /// gate it on the permission broker decision (`SandboxPermissionOverlay`)
+    /// and must never persist `allow_always` for it.
+    pub async fn exec_unsandboxed(
+        &self,
+        request: ShellExecRequest,
+        cancel: CancellationToken,
+        on_output: ShellOutputSink<'_>,
+    ) -> Result<ShellExecOutput, String> {
+        if let Some(audit) = &self.audit {
+            let _ = audit.append(
+                AuditRecord::now(self.session_id.clone(), "escalation_executed")
+                    .with_kind(DenyKind::Escalation)
+                    .with_target(request.workdir.display().to_string())
+                    .with_detail(format!("command: {}", request.command)),
+            );
+        }
+        LocalShellBackend::new()
+            .exec(request, cancel, on_output)
+            .await
+    }
+
+    /// Alias for [`Self::exec_unsandboxed`].
+    pub async fn exec_escalated(
+        &self,
+        request: ShellExecRequest,
+        cancel: CancellationToken,
+        on_output: ShellOutputSink<'_>,
+    ) -> Result<ShellExecOutput, String> {
+        self.exec_unsandboxed(request, cancel, on_output).await
+    }
+
+    /// Dispatch one command either to the sandbox or to the explicit
+    /// single-command unsandboxed path based on the approval outcome.
+    pub async fn exec_with_escalation(
+        &self,
+        request: ShellExecRequest,
+        escalate: bool,
+        cancel: CancellationToken,
+        on_output: ShellOutputSink<'_>,
+    ) -> Result<ShellExecOutput, String> {
+        if escalate {
+            self.exec_unsandboxed(request, cancel, on_output).await
+        } else {
+            self.exec(request, cancel, on_output).await
+        }
     }
 }
 

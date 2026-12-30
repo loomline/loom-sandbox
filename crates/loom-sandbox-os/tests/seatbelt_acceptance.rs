@@ -7,8 +7,22 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use loom_core::CancellationToken;
-use loom_sandbox_core::{ExecSpec, SandboxDriver, SandboxPolicy};
+use loom_sandbox_core::{DenialObserver, DenyKind, ExecSpec, SandboxDriver, SandboxPolicy};
 use loom_sandbox_os::SeatbeltDriver;
+
+#[derive(Default)]
+struct CountingObserver {
+    denials: std::sync::atomic::AtomicUsize,
+}
+
+impl DenialObserver for CountingObserver {
+    fn on_denial(&self, kind: DenyKind, _target: &str, _hint: &str) {
+        if kind == DenyKind::Network {
+            self.denials
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
 
 async fn run(
     driver: &SeatbeltDriver,
@@ -241,6 +255,8 @@ async fn seatbelt_allowlist_network_routes_through_local_proxy() {
     });
 
     let driver = SeatbeltDriver::new();
+    let observer = std::sync::Arc::new(CountingObserver::default());
+    driver.set_denial_observer("seatbelt-proxy", observer.clone());
     let policy =
         SandboxPolicy::workspace_default(ws.path()).with_network(NetworkPolicy::Allowlist {
             domains: vec!["127.0.0.1".into()],
@@ -276,6 +292,10 @@ async fn seatbelt_allowlist_network_routes_through_local_proxy() {
     )
     .await;
     assert_ne!(out.exit_code, Some(0), "non-allowlisted host must fail");
+    assert!(
+        observer.denials.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "proxy denial must notify the session denial observer"
+    );
 
     driver.destroy(&handle).await.unwrap();
 }

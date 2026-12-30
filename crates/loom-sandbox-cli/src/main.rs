@@ -33,6 +33,8 @@ pub struct SandboxCliConfig {
     pub dynamic_approval: bool,
     pub strict_permissions: bool,
     pub confirm: bool,
+    /// Explicit single-command unsandboxed escalation (`--escalate`).
+    pub escalate: bool,
     pub credentials: Vec<CredentialBinding>,
     pub command: Vec<String>,
 }
@@ -51,6 +53,7 @@ impl Default for SandboxCliConfig {
             dynamic_approval: false,
             strict_permissions: false,
             confirm: false,
+            escalate: false,
             credentials: Vec::new(),
             command: Vec::new(),
         }
@@ -319,7 +322,7 @@ pub fn parse_config(
         config.network_mode = value.to_ascii_lowercase();
     }
     if cli_escalate {
-        config.mode = SandboxMode::DangerFullAccess;
+        config.escalate = true;
     }
     if !matches!(config.network_mode.as_str(), "deny" | "allow" | "allowlist") {
         return Err(format!("invalid network mode: {}", config.network_mode));
@@ -327,6 +330,12 @@ pub fn parse_config(
     if config.mode == SandboxMode::DangerFullAccess && !config.confirm {
         return Err(
             "DangerFullAccess/off requires explicit --sandbox-confirm (never allow_always)".into(),
+        );
+    }
+    if config.escalate && !config.confirm {
+        return Err(
+            "unsandboxed escalation requires explicit --sandbox-confirm (single command, never allow_always)"
+                .into(),
         );
     }
     validate_credentials(&config.credentials)?;
@@ -668,21 +677,25 @@ async fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let command = build_shell_command(&config.command);
+    let stats = Arc::new(SandboxStats::new());
     let shell = SandboxShellBackend::with_session_id(Arc::clone(&driver), policy, session_id)
         .with_audit(Arc::clone(&audit))
-        .with_stats(Arc::new(SandboxStats::new()));
+        .with_stats(Arc::clone(&stats));
     let mut sink = |_stream, text: &str| print!("{text}");
-    let outcome = shell
-        .exec(
-            ShellExecRequest {
-                command,
-                workdir: config.workspace.clone(),
-                timeout: None,
-            },
-            CancellationToken::new(),
-            &mut sink,
-        )
-        .await;
+    let request = ShellExecRequest {
+        command,
+        workdir: config.workspace.clone(),
+        timeout: None,
+    };
+    let outcome = if config.escalate {
+        shell
+            .exec_escalated(request, CancellationToken::new(), &mut sink)
+            .await
+    } else {
+        shell
+            .exec(request, CancellationToken::new(), &mut sink)
+            .await
+    };
     let result = match outcome {
         Ok(ShellExecOutput::Exited {
             exit_code, signal, ..
@@ -1032,6 +1045,29 @@ credentials = [
         assert_eq!(exit_status_code(None, Some(15)), 143);
         assert_eq!(exit_status_code(None, None), 1);
         assert_eq!(exit_status_code(Some(0), Some(9)), 0);
+    }
+
+    #[test]
+    fn escalation_requires_confirmation_and_keeps_session_policy() {
+        let err = parse_config(
+            &args(&["--sandbox-escalate", "--", "echo", "hi"]),
+            &BTreeMap::new(),
+            None,
+            Path::new("/cwd"),
+        )
+        .unwrap_err();
+        assert!(err.contains("confirm"), "{err}");
+
+        let parsed = parse_config(
+            &args(&["--sandbox-escalate", "--confirm", "--", "echo", "hi"]),
+            &BTreeMap::new(),
+            None,
+            Path::new("/cwd"),
+        )
+        .unwrap();
+        assert!(parsed.escalate);
+        assert_eq!(parsed.mode, SandboxMode::WorkspaceWrite);
+        assert_eq!(parsed.command, vec!["echo".to_string(), "hi".to_string()]);
     }
 
     #[tokio::test]

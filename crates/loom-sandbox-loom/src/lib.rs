@@ -28,11 +28,14 @@ pub use permission::{
 };
 pub use sandbox_fs::SandboxFsBackend;
 pub use sandbox_search::SandboxSearchBackend;
-pub use sandbox_shell::{SandboxShellBackend, default_policy};
+pub use sandbox_shell::{SandboxShellBackend, SharedHandle, default_policy};
 pub use session::SandboxSession;
 pub use stats::SandboxStats;
 pub use task::{SandboxTaskBackend, SandboxTaskPayload};
-pub use ui::{sandbox_footer_descriptor, sandbox_status_text, sandbox_ui_descriptors_provider};
+pub use ui::{
+    sandbox_footer_descriptor, sandbox_footer_descriptor_with_domains, sandbox_status_text,
+    sandbox_status_text_with_domains, sandbox_ui_descriptors_provider,
+};
 
 use async_trait::async_trait;
 use loom_core::CancellationToken;

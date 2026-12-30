@@ -16,7 +16,7 @@ use crate::sandbox_fs::SandboxFsBackend;
 use crate::sandbox_search::SandboxSearchBackend;
 use crate::sandbox_shell::SandboxShellBackend;
 use crate::stats::SandboxStats;
-use crate::ui::sandbox_footer_descriptor;
+use crate::ui::sandbox_footer_descriptor_with_domains;
 
 /// Prepared sandbox session exposing harness-ready backends and control surfaces.
 pub struct SandboxSession {
@@ -69,7 +69,8 @@ impl SandboxSession {
             shared.clone(),
             Arc::clone(&stats),
             Arc::clone(&audit),
-        );
+        )
+        .with_handle_slot(shell.handle_slot());
         if let Some(broker) = confirmation {
             control = control.with_confirmation(broker);
         }
@@ -168,7 +169,12 @@ impl SandboxSession {
     }
 
     pub fn footer_descriptor(&self) -> UiDescriptor {
-        sandbox_footer_descriptor(self.driver.name(), &self.control.policy(), &self.stats)
+        sandbox_footer_descriptor_with_domains(
+            self.driver.name(),
+            &self.control.policy(),
+            &self.stats,
+            &self.control.allowed_domains(),
+        )
     }
 
     /// Background-task backend routing commands through this session's

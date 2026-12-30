@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use loom_sandbox_core::DenyKind;
+use loom_sandbox_core::{DenialObserver, DenyKind};
 
 /// Atomic counters of sandbox-blocked operations (`read`, `write`, `network`).
 #[derive(Debug, Default)]
@@ -66,5 +66,11 @@ impl SandboxStats {
             self.network(),
             self.other()
         )
+    }
+}
+
+impl DenialObserver for SandboxStats {
+    fn on_denial(&self, kind: DenyKind, _target: &str, _hint: &str) {
+        self.record(kind);
     }
 }

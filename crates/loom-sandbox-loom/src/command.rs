@@ -14,6 +14,7 @@ use loom_sandbox_core::{
 };
 
 use crate::path_policy::SharedPolicy;
+use crate::sandbox_shell::SharedHandle;
 use crate::stats::SandboxStats;
 
 type DangerSavedPolicy = (
@@ -30,7 +31,7 @@ const SANDBOX_COMMAND_DESCRIPTION: &str =
 /// Shared control surface backing the `/sandbox` command.
 pub struct SandboxControl {
     driver: Arc<dyn SandboxDriver>,
-    handle: Mutex<Option<SandboxHandle>>,
+    handle: SharedHandle,
     policy: SharedPolicy,
     stats: Arc<SandboxStats>,
     audit: Arc<AuditLog>,
@@ -58,9 +59,15 @@ impl SandboxControl {
         stats: Arc<SandboxStats>,
         audit: Arc<AuditLog>,
     ) -> Self {
+        if let Some(handle) = &handle {
+            driver.set_denial_observer(
+                &handle.session_id,
+                Arc::clone(&stats) as Arc<dyn loom_sandbox_core::DenialObserver>,
+            );
+        }
         Self {
             driver,
-            handle: Mutex::new(handle),
+            handle: SharedHandle::new(handle),
             policy,
             stats,
             audit,
@@ -73,6 +80,12 @@ impl SandboxControl {
 
     pub fn with_confirmation(mut self, broker: Arc<dyn UserInputBroker>) -> Self {
         self.confirmation = Some(broker);
+        self
+    }
+
+    /// Share the shell backend's handle slot so rebuilds stay in sync.
+    pub fn with_handle_slot(mut self, slot: SharedHandle) -> Self {
+        self.handle = slot;
         self
     }
 
@@ -94,7 +107,7 @@ impl SandboxControl {
     }
 
     pub fn session_handle(&self) -> Option<SandboxHandle> {
-        self.handle.lock().expect("handle lock").clone()
+        self.handle.get()
     }
 
     pub fn driver_name(&self) -> &'static str {
@@ -290,11 +303,11 @@ impl SandboxControl {
     async fn restore_policy_session(&self, session_id: &str, old_policy: &SandboxPolicy) {
         match self.driver.prepare_session(session_id, old_policy).await {
             Ok(restored) => {
-                *self.handle.lock().expect("handle lock") = Some(restored.clone());
+                self.handle.set(Some(restored.clone()));
                 let _ = self.reapply_domains(&restored).await;
             }
             Err(_) => {
-                *self.handle.lock().expect("handle lock") = None;
+                self.handle.set(None);
             }
         }
     }
@@ -312,7 +325,7 @@ impl SandboxControl {
                 .await
             {
                 Ok(new_handle) => {
-                    *self.handle.lock().expect("handle lock") = Some(new_handle.clone());
+                    self.handle.set(Some(new_handle.clone()));
                     if let Err(err) = self.reapply_domains(&new_handle).await {
                         let _ = self.driver.destroy(&new_handle).await;
                         self.restore_policy_session(&handle.session_id, &old_policy)

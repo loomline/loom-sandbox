@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use loom_core::CancellationToken;
 use loom_sandbox_core::{
-    ExecEvent, ExecOutcome, ExecSpec, NetworkPolicy, SandboxDriver, SandboxError, SandboxHandle,
-    SandboxMode, SandboxPolicy, WorkspaceMountMode, effective_timeout, prefix_contains,
-    wildcard_matching_entries,
+    DenialObserver, ExecEvent, ExecOutcome, ExecSpec, NetworkPolicy, SandboxDriver, SandboxError,
+    SandboxHandle, SandboxMode, SandboxPolicy, WorkspaceMountMode, effective_timeout,
+    prefix_contains, wildcard_matching_entries,
 };
 
 use crate::process::{
@@ -26,6 +26,7 @@ struct BwrapSession {
 #[derive(Default)]
 pub struct BubblewrapDriver {
     sessions: Mutex<HashMap<String, BwrapSession>>,
+    denial_observers: Mutex<HashMap<String, Arc<dyn DenialObserver>>>,
 }
 
 impl std::fmt::Debug for BubblewrapDriver {
@@ -286,7 +287,16 @@ impl SandboxDriver for BubblewrapDriver {
         run_command(command, cancel, tracked_pids, on_output).await
     }
 
+    fn set_denial_observer(&self, session_id: &str, observer: Arc<dyn DenialObserver>) {
+        if let Ok(mut observers) = self.denial_observers.lock() {
+            observers.insert(session_id.to_string(), observer);
+        }
+    }
+
     async fn destroy(&self, handle: &SandboxHandle) -> Result<(), SandboxError> {
+        if let Ok(mut observers) = self.denial_observers.lock() {
+            observers.remove(&handle.session_id);
+        }
         let session = {
             let mut guard = self
                 .sessions

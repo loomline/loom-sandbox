@@ -574,6 +574,36 @@ async fn host_search(
     .map_err(|err| SandboxError::execution(format!("host search task failed: {err}")))?
 }
 
+/// Copy one file into an isolated workspace, preferring APFS `clonefile(2)`
+/// on macOS and falling back to a byte copy where cloning is unavailable.
+#[cfg(target_os = "macos")]
+fn copy_file_isolated(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let from_c = CString::new(from.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL"))?;
+    let to_c = CString::new(to.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL"))?;
+    // SAFETY: both pointers are valid NUL-terminated path strings for the call.
+    let rc = unsafe { libc::clonefile(from_c.as_ptr(), to_c.as_ptr(), 0) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let clone_err = std::io::Error::last_os_error();
+    match clone_err.raw_os_error() {
+        // Fall back only for filesystems that do not support cloning or when
+        // the destination already exists; never silently ignore other errors.
+        Some(libc::ENOTSUP) | Some(libc::EXDEV) | Some(libc::EEXIST) | Some(libc::EINVAL) => {}
+        _ => return Err(clone_err),
+    }
+    std::fs::copy(from, to).map(|_| ())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn copy_file_isolated(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::copy(from, to).map(|_| ())
+}
+
 fn copy_tree(src: &Path, dst: &Path) -> Result<(), SandboxError> {
     fn inner(src: &Path, dst: &Path, root: bool) -> Result<(), SandboxError> {
         std::fs::create_dir_all(dst)
@@ -599,7 +629,7 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<(), SandboxError> {
             if file_type.is_dir() {
                 inner(&from, &to, false)?;
             } else if file_type.is_file() {
-                std::fs::copy(&from, &to).map_err(|err| {
+                copy_file_isolated(&from, &to).map_err(|err| {
                     SandboxError::execution(format!(
                         "copy {} to {}: {err}",
                         from.display(),
@@ -1433,8 +1463,7 @@ impl SandboxDriver for DockerDriver {
             .parent()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| CONTAINER_WORKSPACE.to_string());
-        let temp = format!("{cpath}.loom-tmp-{}", std::process::id());
-        let script = r#"p="$3"; case "$p" in /*) ;; *) exit 43;; esac; rest="${p#/}"; cur=""; while [ -n "$rest" ]; do case "$rest" in */*) part="${rest%%/*}"; rest="${rest#*/}";; *) part="$rest"; rest="";; esac; [ -n "$part" ] || continue; cur="$cur/$part"; if [ -L "$cur" ]; then exit 42; fi; done; [ -d "$p" ] && exit 42; mkdir -p -- "$1" || exit 1; tmp=$(mktemp "$3.loom-tmp-XXXXXX") || exit 1; trap 'rm -f -- "$tmp"' EXIT; cat > "$tmp" || exit 1; mv -f -- "$tmp" "$3" || exit 1; trap - EXIT"#;
+        let script = r#"p="$2"; case "$p" in /*) ;; *) exit 43;; esac; rest="${p#/}"; cur=""; while [ -n "$rest" ]; do case "$rest" in */*) part="${rest%%/*}"; rest="${rest#*/}";; *) part="$rest"; rest="";; esac; [ -n "$part" ] || continue; cur="$cur/$part"; if [ -L "$cur" ]; then exit 42; fi; done; [ -d "$p" ] && exit 42; mkdir -p -- "$1" || exit 1; tmp=$(mktemp "$2.loom-tmp-XXXXXX") || exit 1; trap 'rm -f -- "$tmp"' EXIT; cat > "$tmp" || exit 1; mv -f -- "$tmp" "$2" || exit 1; trap - EXIT"#;
         let mut child = Command::new(&self.docker_bin)
             .arg("exec")
             .arg("-i")
@@ -1444,7 +1473,6 @@ impl SandboxDriver for DockerDriver {
             .arg(script)
             .arg("sh")
             .arg(&dir)
-            .arg(&temp)
             .arg(&cpath)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())

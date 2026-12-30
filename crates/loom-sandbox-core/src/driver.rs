@@ -2,13 +2,14 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::error::SandboxError;
-use crate::policy::SandboxPolicy;
+use crate::policy::{DenyKind, SandboxPolicy};
 
 /// Opaque handle returned by [`SandboxDriver::prepare_session`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +142,13 @@ pub struct ApplyFilter {
     pub paths: Vec<PathBuf>,
     /// Explicit confirmation token required for destructive apply operations.
     pub confirmed: bool,
+}
+
+/// Observer notified when a driver or its embedded proxy denies an operation.
+///
+/// The host adapts this to per-session `SandboxStats` and audit surfaces.
+pub trait DenialObserver: Send + Sync {
+    fn on_denial(&self, kind: DenyKind, target: &str, hint: &str);
 }
 
 /// Uniform driver contract implemented by native OS and container/micro-VM backends.
@@ -298,6 +306,10 @@ pub trait SandboxDriver: Send + Sync {
             self.name()
         )))
     }
+
+    /// Attach a denial observer for one session. Drivers that enforce network
+    /// policy through an embedded proxy forward proxy denials to it.
+    fn set_denial_observer(&self, _session_id: &str, _observer: Arc<dyn DenialObserver>) {}
 
     /// Destroy per-session resources. Safe to call multiple times.
     async fn destroy(&self, handle: &SandboxHandle) -> Result<(), SandboxError>;

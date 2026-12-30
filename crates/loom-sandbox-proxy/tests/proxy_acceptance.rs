@@ -1313,3 +1313,35 @@ async fn plain_http_upstream_connect_failure_returns_bad_gateway() {
     assert!(response.contains("502 Bad Gateway"), "{response}");
     proxy.shutdown();
 }
+
+struct CountingObserver {
+    denials: std::sync::atomic::AtomicUsize,
+}
+
+impl loom_sandbox_core::DenialObserver for CountingObserver {
+    fn on_denial(&self, kind: loom_sandbox_core::DenyKind, _target: &str, _hint: &str) {
+        assert_eq!(kind, loom_sandbox_core::DenyKind::Network);
+        self.denials
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn proxy_denials_notify_session_observer() {
+    let dir = tempfile::tempdir().unwrap();
+    let observer = Arc::new(CountingObserver {
+        denials: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let mut config = base_config(dir.path(), "observer", NetworkPolicy::Deny);
+    config.denial_observer = Some(observer.clone());
+    let proxy = start(config).await;
+    let (upstream_port, _seen) = start_http_echo_server().await;
+    let target = format!("127.0.0.1:{upstream_port}");
+    let response = http_via_proxy(proxy.port(), &target, "", "hi").await;
+    assert!(response.contains("403 Forbidden"), "{response}");
+    assert!(
+        observer.denials.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "network denial must reach the session observer"
+    );
+    proxy.shutdown();
+}

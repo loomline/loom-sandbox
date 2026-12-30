@@ -11,8 +11,8 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use loom_sandbox_core::{
-    AuditLog, AuditRecord, DenyKind, NetworkPolicy, OWNER_MARKER_FILE, SandboxError, SandboxPolicy,
-    mark_owned_dir, safe_session_component,
+    AuditLog, AuditRecord, DenialObserver, DenyKind, NetworkPolicy, OWNER_MARKER_FILE,
+    SandboxError, SandboxPolicy, mark_owned_dir, safe_session_component,
 };
 use rustls::ClientConfig;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -40,6 +40,8 @@ pub struct ProxyConfig {
     pub credentials: CredentialStore,
     pub state_dir: PathBuf,
     pub extra_upstream_ca_pem: Option<String>,
+    /// Optional per-session observer receiving every proxy network denial.
+    pub denial_observer: Option<Arc<dyn DenialObserver>>,
 }
 
 impl ProxyConfig {
@@ -60,6 +62,7 @@ impl ProxyConfig {
             credentials,
             state_dir,
             extra_upstream_ca_pem: None,
+            denial_observer: None,
         }
     }
 }
@@ -75,6 +78,7 @@ struct ProxyState {
     credentials: CredentialStore,
     ca: SessionCa,
     upstream_tls: Arc<ClientConfig>,
+    denial_observer: Option<Arc<dyn DenialObserver>>,
 }
 
 impl ProxyState {
@@ -85,6 +89,9 @@ impl ProxyState {
             host.to_string(),
             detail,
         ));
+        if let Some(observer) = &self.denial_observer {
+            observer.on_denial(DenyKind::Network, host, detail);
+        }
     }
 
     async fn authorize(&self, host: &str, port: u16, context: Option<&str>) -> bool {
@@ -339,6 +346,7 @@ pub async fn start_proxy(config: ProxyConfig) -> Result<ProxyHandle, SandboxErro
         credentials: config.credentials,
         ca,
         upstream_tls,
+        denial_observer: config.denial_observer,
     });
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .await

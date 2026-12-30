@@ -806,3 +806,70 @@ async fn driver_search_backend_rejects_symlinked_search_root() {
     assert!(text.contains("[sandbox-denied:read]"), "{text}");
     session.destroy().await.unwrap();
 }
+
+#[tokio::test]
+async fn escalated_single_command_runs_on_host_outside_sandbox_scope() {
+    let ws = workspace();
+    let outside = workspace();
+    let state = workspace();
+    let driver: Arc<dyn SandboxDriver> = Arc::new(MockDriver::new());
+    let audit = Arc::new(AuditLog::new(state.path(), "escalation-exec"));
+    let shell = Arc::new(
+        SandboxShellBackend::with_session_id(
+            driver,
+            SandboxPolicy::workspace_default(ws.path()),
+            "escalation-exec",
+        )
+        .with_audit(Arc::clone(&audit))
+        .with_stats(Arc::new(SandboxStats::new())),
+    );
+    let cancel = CancellationToken::new();
+    fn sink(_stream: loom_tools::shell::ShellStream, _text: &str) {}
+    let mut sink = sink;
+
+    // Sandboxed path rejects workdir outside the workspace scope.
+    let err = shell
+        .exec(
+            ShellExecRequest {
+                command: "echo sandbox".into(),
+                workdir: outside.path().to_path_buf(),
+                timeout: None,
+            },
+            cancel.clone(),
+            &mut sink,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("[sandbox-denied:read]"), "{err}");
+
+    // Explicit single-command escalation executes on the host once.
+    let output = shell
+        .exec_escalated(
+            ShellExecRequest {
+                command: "pwd".into(),
+                workdir: outside.path().to_path_buf(),
+                timeout: None,
+            },
+            cancel.clone(),
+            &mut sink,
+        )
+        .await
+        .unwrap();
+    match output {
+        ShellExecOutput::Exited {
+            output, exit_code, ..
+        } => {
+            assert_eq!(exit_code, Some(0), "{output}");
+            let printed = std::fs::canonicalize(output.trim()).unwrap();
+            assert_eq!(printed, std::fs::canonicalize(outside.path()).unwrap());
+        }
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+    let records = audit.read_all().unwrap();
+    assert!(
+        records
+            .iter()
+            .any(|r| r.event == "escalation_executed" && r.kind.is_some()),
+        "{records:?}"
+    );
+}

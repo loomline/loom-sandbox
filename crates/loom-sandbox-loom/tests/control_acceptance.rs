@@ -669,3 +669,174 @@ async fn mode_off_cycle_preserves_custom_deny_paths() {
     assert!(restored.check_write(&custom_write.join("x")).is_err());
     session.destroy().await.unwrap();
 }
+
+#[tokio::test]
+async fn footer_reflects_session_dynamic_allowlist_entries() {
+    let ws = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let driver: Arc<dyn SandboxDriver> = Arc::new(MockDriver::new());
+    let session = SandboxSession::start(
+        driver,
+        SandboxPolicy::workspace_default(ws.path()),
+        state.path(),
+        "footer-session-net",
+    )
+    .await
+    .unwrap();
+    session
+        .control()
+        .execute("net allow Example.COM.")
+        .await
+        .unwrap();
+    let text = session.footer_descriptor().text;
+    assert!(
+        text.contains("net:allowlist(1)"),
+        "session allowlist must be counted in footer: {text}"
+    );
+    let provider = session.ui_descriptors_provider();
+    let (descriptors, _) = provider();
+    assert!(
+        descriptors[0].text.contains("net:allowlist(1)"),
+        "{}",
+        descriptors[0].text
+    );
+
+    // Static + session entries are deduplicated in the footer count.
+    let policy = SandboxPolicy::workspace_default(ws.path()).with_network(
+        loom_sandbox_core::NetworkPolicy::Allowlist {
+            domains: vec!["example.com".into(), "static.example".into()],
+            dynamic_approval: false,
+        },
+    );
+    let text = loom_sandbox_loom::sandbox_status_text_with_domains(
+        "mock",
+        &policy,
+        &SandboxStats::new(),
+        &["example.com".into(), "dynamic.example".into()],
+    );
+    assert!(text.contains("net:allowlist(3)"), "{text}");
+    session.destroy().await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_rebuild_and_rollback_leaves_shared_handle_empty() {
+    use loom_sandbox_core::{
+        ExecEvent, ExecOutcome, ExecSpec, FsMetadata, SandboxError, SandboxHandle,
+    };
+
+    struct FlakyDriver {
+        fail_prepare: std::sync::atomic::AtomicBool,
+        destroyed: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl SandboxDriver for FlakyDriver {
+        fn name(&self) -> &'static str {
+            "flaky"
+        }
+        async fn probe(&self) -> Result<(), SandboxError> {
+            Ok(())
+        }
+        async fn prepare_session(
+            &self,
+            session_id: &str,
+            _policy: &SandboxPolicy,
+        ) -> Result<SandboxHandle, SandboxError> {
+            if self.fail_prepare.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(SandboxError::execution("prepare exploded"));
+            }
+            Ok(SandboxHandle {
+                session_id: session_id.to_string(),
+                driver_name: self.name().to_string(),
+            })
+        }
+        async fn exec(
+            &self,
+            _handle: &SandboxHandle,
+            _spec: ExecSpec,
+            _cancel: loom_core::CancellationToken,
+            _on_output: &mut (dyn FnMut(ExecEvent) + Send),
+        ) -> Result<ExecOutcome, SandboxError> {
+            Ok(ExecOutcome::exited(Some(0)))
+        }
+        async fn fs_read(
+            &self,
+            _handle: &SandboxHandle,
+            _path: &std::path::Path,
+            _cancel: loom_core::CancellationToken,
+        ) -> Result<Vec<u8>, SandboxError> {
+            Err(SandboxError::Unavailable("unused".into()))
+        }
+        async fn fs_write_atomic(
+            &self,
+            _handle: &SandboxHandle,
+            _path: &std::path::Path,
+            _bytes: &[u8],
+            _cancel: loom_core::CancellationToken,
+        ) -> Result<(), SandboxError> {
+            Err(SandboxError::Unavailable("unused".into()))
+        }
+        async fn fs_metadata(
+            &self,
+            _handle: &SandboxHandle,
+            _path: &std::path::Path,
+            _cancel: loom_core::CancellationToken,
+        ) -> Result<FsMetadata, SandboxError> {
+            Err(SandboxError::Unavailable("unused".into()))
+        }
+        async fn destroy(&self, _handle: &SandboxHandle) -> Result<(), SandboxError> {
+            self.destroyed
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let ws = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let driver = Arc::new(FlakyDriver {
+        fail_prepare: std::sync::atomic::AtomicBool::new(false),
+        destroyed: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let session = SandboxSession::start(
+        driver.clone(),
+        SandboxPolicy::workspace_default(ws.path()),
+        state.path(),
+        "flaky-control",
+    )
+    .await
+    .unwrap();
+    driver
+        .fail_prepare
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let err = session
+        .control()
+        .execute("mode ro --confirm")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("prepare exploded"), "{err}");
+    assert!(
+        session.control().session_handle().is_none(),
+        "control handle must be cleared when rollback also fails"
+    );
+
+    // The shell must not keep executing against a stale handle: clearing the
+    // shared slot forces both surfaces to observe the same empty state.
+    use loom_tools::shell::{ShellBackend, ShellExecRequest};
+    let shell = session.shell_backend();
+    fn sink(_stream: loom_tools::shell::ShellStream, _text: &str) {}
+    let mut sink = sink;
+    let err = shell
+        .exec(
+            ShellExecRequest {
+                command: "echo hi".into(),
+                workdir: ws.path().to_path_buf(),
+                timeout: None,
+            },
+            loom_core::CancellationToken::new(),
+            &mut sink,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("prepare exploded"), "{err}");
+    let _ = session.destroy().await;
+}

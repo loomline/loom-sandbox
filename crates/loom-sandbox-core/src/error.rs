@@ -12,7 +12,7 @@ pub enum SandboxError {
     #[error("sandbox driver unavailable: {0}")]
     Unavailable(String),
     /// Structured policy denial with a fixed `[sandbox-denied:<kind>]` prefix.
-    #[error("[sandbox-denied:{}] {} (denied: {}): {}", .kind.as_str(), .kind.as_str(), .path_or_host, .hint)]
+    #[error("[sandbox-denied:{}] {}: {}", .kind.as_str(), .path_or_host, .hint)]
     Denied {
         kind: DenyKind,
         path_or_host: String,
@@ -50,5 +50,19 @@ impl SandboxError {
             Self::Denied { kind, .. } => Some(format!("[sandbox-denied:{}]", kind.as_str())),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn denial_display_has_single_kind_marker() {
+        let err = SandboxError::denied(DenyKind::Read, "/secret", "denied path");
+        let text = err.to_string();
+        assert_eq!(text, "[sandbox-denied:read] /secret: denied path");
+        assert_eq!(text.matches("sandbox-denied").count(), 1);
+        assert_eq!(text.matches("read").count(), 1);
     }
 }

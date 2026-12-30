@@ -9,10 +9,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use loom_core::CancellationToken;
 use loom_sandbox_core::{
-    AuditLog, ExecEvent, ExecOutcome, ExecSpec, NetworkPolicy, SandboxDriver, SandboxError,
-    SandboxHandle, SandboxMode, SandboxPolicy, WorkspaceMountMode, cleanup_orphaned_dirs,
-    cleanup_orphaned_dirs_with_name_fallback, effective_timeout, mark_owned_dir,
-    safe_session_component,
+    AuditLog, DenialObserver, ExecEvent, ExecOutcome, ExecSpec, NetworkPolicy, SandboxDriver,
+    SandboxError, SandboxHandle, SandboxMode, SandboxPolicy, WorkspaceMountMode,
+    cleanup_orphaned_dirs, cleanup_orphaned_dirs_with_name_fallback, effective_timeout,
+    mark_owned_dir, safe_session_component,
 };
 use loom_sandbox_proxy::{
     CredentialStore, NetworkApprovalBroker, ProxyConfig, ProxyHandle, start_proxy,
@@ -42,6 +42,7 @@ pub struct SeatbeltDriver {
     broker: Option<Arc<dyn NetworkApprovalBroker>>,
     interactive: bool,
     approval_timeout: Option<Duration>,
+    denial_observers: Mutex<HashMap<String, Arc<dyn DenialObserver>>>,
 }
 
 impl std::fmt::Debug for SeatbeltDriver {
@@ -190,6 +191,11 @@ impl SandboxDriver for SeatbeltDriver {
                 .unwrap_or_else(|| std::env::temp_dir().join("loom-sandbox-state"));
             let audit = Arc::new(AuditLog::new(&state_dir, session_id));
             let credentials = CredentialStore::from_bindings(&canonical_policy.env.credentials);
+            let denial_observer = self
+                .denial_observers
+                .lock()
+                .ok()
+                .and_then(|observers| observers.get(session_id).cloned());
             let config = ProxyConfig {
                 session_id: session_id.to_string(),
                 network: canonical_policy.network.clone(),
@@ -203,6 +209,7 @@ impl SandboxDriver for SeatbeltDriver {
                     .join(safe_session_component(session_id))
                     .join("proxy"),
                 extra_upstream_ca_pem: None,
+                denial_observer,
             };
             let handle = start_proxy(config).await?;
             extra_env = handle.env_overrides();
@@ -362,7 +369,16 @@ impl SandboxDriver for SeatbeltDriver {
         })
     }
 
+    fn set_denial_observer(&self, session_id: &str, observer: Arc<dyn DenialObserver>) {
+        if let Ok(mut observers) = self.denial_observers.lock() {
+            observers.insert(session_id.to_string(), observer);
+        }
+    }
+
     async fn destroy(&self, handle: &SandboxHandle) -> Result<(), SandboxError> {
+        if let Ok(mut observers) = self.denial_observers.lock() {
+            observers.remove(&handle.session_id);
+        }
         let session = {
             let mut guard = self
                 .sessions

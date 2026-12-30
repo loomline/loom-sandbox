@@ -10,8 +10,8 @@ pub mod policy;
 
 pub use audit::{AuditLog, AuditRecord, safe_session_component};
 pub use driver::{
-    ApplyFilter, ExecEvent, ExecOutcome, ExecSpec, FsMetadata, SandboxDriver, SandboxHandle,
-    SearchMatch, SearchQuery, TaskHandle, TaskOutcome, TaskSpec,
+    ApplyFilter, DenialObserver, ExecEvent, ExecOutcome, ExecSpec, FsMetadata, SandboxDriver,
+    SandboxHandle, SearchMatch, SearchQuery, TaskHandle, TaskOutcome, TaskSpec,
 };
 pub use error::SandboxError;
 pub use mock::MockDriver;

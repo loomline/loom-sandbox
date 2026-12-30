@@ -169,6 +169,25 @@ impl loom_sandbox_core::SandboxDriver for NativeOsDriver {
         }
     }
 
+    fn set_denial_observer(
+        &self,
+        session_id: &str,
+        observer: std::sync::Arc<dyn loom_sandbox_core::DenialObserver>,
+    ) {
+        #[cfg(target_os = "macos")]
+        {
+            self.seatbelt.set_denial_observer(session_id, observer);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.bwrap.set_denial_observer(session_id, observer);
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = (session_id, observer);
+        }
+    }
+
     async fn destroy(
         &self,
         handle: &loom_sandbox_core::SandboxHandle,
