@@ -2,6 +2,9 @@
 name = "loom-sandbox-cli"
 version.workspace = true
 edition.workspace = true
+description = "Thin CLI wrapper around loom-coding-agent that executes every tool below Tool::execute in a sandbox"
+license-file.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "loom-sandbox"

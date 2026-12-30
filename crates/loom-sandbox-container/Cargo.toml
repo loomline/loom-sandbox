@@ -2,6 +2,9 @@
 name = "loom-sandbox-container"
 version.workspace = true
 edition.workspace = true
+description = "Docker and OpenSandbox container drivers with bind-mount and isolated-copy workspaces"
+license-file.workspace = true
+repository.workspace = true
 
 [dependencies]
 async-trait.workspace = true

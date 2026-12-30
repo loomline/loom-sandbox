@@ -5,6 +5,9 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+license-file = "LICENSE"
+repository = "https://github.com/loomline/loom-sandbox"
+homepage = "https://github.com/loomline/loom-sandbox"
 
 [workspace.dependencies]
 async-trait = "0.1"

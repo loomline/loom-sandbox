@@ -2,6 +2,9 @@
 name = "loom-sandbox-proxy"
 version.workspace = true
 edition.workspace = true
+description = "Local HTTP/CONNECT and SOCKS5 filtering proxy with dynamic domain approval and credential injection"
+license-file.workspace = true
+repository.workspace = true
 
 [dependencies]
 async-trait.workspace = true

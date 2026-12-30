@@ -2,6 +2,9 @@
 name = "loom-sandbox-loom"
 version.workspace = true
 edition.workspace = true
+description = "loom-harness adapters: sandboxed tool and task backends, permission overlay, /sandbox command, TUI status"
+license-file.workspace = true
+repository.workspace = true
 
 [dependencies]
 async-trait.workspace = true

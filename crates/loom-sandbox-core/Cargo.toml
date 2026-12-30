@@ -2,6 +2,9 @@
 name = "loom-sandbox-core"
 version.workspace = true
 edition.workspace = true
+description = "Sandbox policy, driver trait, audit log, and fail-closed errors for loom-sandbox"
+license-file.workspace = true
+repository.workspace = true
 
 [dependencies]
 async-trait.workspace = true
