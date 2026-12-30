@@ -10,6 +10,7 @@ ignore.workspace = true
 libc.workspace = true
 loom-app-server.workspace = true
 loom-core.workspace = true
+loom-embed.workspace = true
 loom-protocol.workspace = true
 loom-runtime.workspace = true
 loom-sandbox-core.workspace = true
@@ -25,5 +26,4 @@ tokio.workspace = true
 [dev-dependencies]
 async-trait.workspace = true
 futures.workspace = true
-loom-embed.workspace = true
 tempfile.workspace = true

@@ -13,7 +13,10 @@ use loom_sandbox_core::{
     AuditLog, AuditRecord, CredentialBinding, NetworkPolicy, SandboxDriver, SandboxError,
     SandboxMode, SandboxPolicy, WorkspaceMountMode,
 };
-use loom_sandbox_loom::{SandboxShellBackend, SandboxStats};
+use loom_sandbox_loom::{
+    SandboxContributor, SandboxDriverFactory, SandboxShellBackend, SandboxStats,
+    SlotUserInputBroker, UserInputNetworkBroker,
+};
 use loom_sandbox_os::{BubblewrapDriver, SeatbeltDriver};
 use loom_sandbox_proxy::{NetworkApprovalBroker, NetworkApprovalDecision, NetworkApprovalRequest};
 use loom_tools::shell::{ShellBackend, ShellExecOutput, ShellExecRequest};
@@ -596,13 +599,116 @@ fn parse_terminal_decision(answer: &str) -> NetworkApprovalDecision {
     }
 }
 
+/// Thin adapter exposing [`SandboxContributor`] through
+/// `loom-coding-agent`'s [`ExecutionContributor`](loom_coding_agent::ExecutionContributor)
+/// contract.
+struct CodingAgentSandboxContributor {
+    inner: Arc<SandboxContributor>,
+}
+
+#[async_trait]
+impl loom_coding_agent::ExecutionContributor for CodingAgentSandboxContributor {
+    async fn attach(
+        &self,
+        ctx: &loom_coding_agent::ExecutionAttachContext<'_>,
+        backends: &mut loom_coding_agent::ExecutionBackends,
+    ) -> Result<loom_runtime::SessionContribution, loom_core::LoomError> {
+        self.inner
+            .attach_into(ctx, &mut backends.tools, &mut backends.task_backend)
+            .await
+    }
+}
+
+struct CliDriverFactory {
+    driver_name: String,
+    dynamic_approval: bool,
+}
+
+#[async_trait]
+impl SandboxDriverFactory for CliDriverFactory {
+    async fn create(
+        &self,
+        ctx: &loom_runtime::SessionAttachContext<'_>,
+    ) -> Result<Arc<dyn SandboxDriver>, SandboxError> {
+        let interactive = ctx.interactive && self.dynamic_approval;
+        let broker: Option<Arc<dyn NetworkApprovalBroker>> = interactive.then(|| {
+            Arc::new(UserInputNetworkBroker::new(Arc::new(
+                SlotUserInputBroker::new(Arc::clone(&ctx.user_input_slot)),
+            ))) as Arc<dyn NetworkApprovalBroker>
+        });
+        resolve_driver_with_network(&self.driver_name, ctx.state_dir, interactive, broker).await
+    }
+}
+
+/// Split CLI args into `(sandbox_args, harness_args, has_separator)`.
+///
+/// When `--` is present, everything runs through the direct single-command
+/// sandbox shell path so existing `-- <cmd>` semantics stay unchanged.
+/// Otherwise `--sandbox-*` flags (plus `--escalate` / `--confirm`) are parsed
+/// for the sandbox contributor and remaining flags are forwarded verbatim to
+/// `loom_coding_agent::frontend::cli::run_with`.
+fn split_sandbox_and_harness_args(args: &[String]) -> (Vec<String>, Vec<String>, bool) {
+    if args.iter().any(|arg| arg == "--") {
+        return (args.to_vec(), Vec::new(), true);
+    }
+    let mut sandbox_args = Vec::new();
+    let mut harness_args = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        index += 1;
+        let (flag, has_inline) = match arg.split_once('=') {
+            Some((flag, _)) if flag.starts_with("--sandbox-") => (flag, true),
+            _ => (arg.as_str(), false),
+        };
+        match flag {
+            "--sandbox-config"
+            | "--sandbox-driver"
+            | "--sandbox-mode"
+            | "--sandbox-mount"
+            | "--sandbox-workspace"
+            | "--sandbox-state-dir"
+            | "--sandbox-network"
+            | "--sandbox-allow-domain" => {
+                sandbox_args.push(arg.clone());
+                if !has_inline
+                    && let Some(next) = args.get(index)
+                    && !next.starts_with("--sandbox-")
+                {
+                    sandbox_args.push(next.clone());
+                    index += 1;
+                }
+            }
+            "--sandbox-dynamic-approval" | "--sandbox-strict-permissions" => {
+                sandbox_args.push(arg.clone());
+                if !has_inline
+                    && let Some(next) = args.get(index)
+                    && parse_bool(next).is_ok()
+                {
+                    sandbox_args.push(next.clone());
+                    index += 1;
+                }
+            }
+            "--sandbox-escalate" | "--escalate" | "--sandbox-confirm" | "--confirm" => {
+                sandbox_args.push(arg.clone());
+            }
+            other if other.starts_with("--sandbox-") => {
+                sandbox_args.push(arg.clone());
+            }
+            _ => harness_args.push(arg.clone()),
+        }
+    }
+    (sandbox_args, harness_args, false)
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let env: BTreeMap<String, String> = std::env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
         .collect();
-    let config_path = match find_config_path(&args) {
+    let (sandbox_args, harness_args, has_separator) = split_sandbox_and_harness_args(&args);
+    let config_path = match find_config_path(&sandbox_args) {
         Ok(path) => path,
         Err(err) => {
             eprintln!("loom-sandbox: {err}");
@@ -621,13 +727,43 @@ async fn main() -> ExitCode {
         }
     };
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let config = match parse_config(&args, &env, config_text.as_deref(), &cwd) {
+    let config = match parse_config(&sandbox_args, &env, config_text.as_deref(), &cwd) {
         Ok(config) => config,
         Err(err) => {
             eprintln!("loom-sandbox: {err}");
             return ExitCode::from(2);
         }
     };
+
+    // Thin harness CLI path: delegate non-`-- <cmd>` invocations (TUI, REPL,
+    // headless `-p`, `--app-server`, `--version`, `--help`) to
+    // `loom_coding_agent::frontend::cli::run_with` with the sandbox contributor
+    // attached.
+    let use_harness = !has_separator
+        && (!harness_args.is_empty() || std::io::IsTerminal::is_terminal(&std::io::stdin()));
+    if use_harness {
+        if config.escalate {
+            eprintln!(
+                "loom-sandbox: --sandbox-escalate only applies to single-command `-- <cmd>` execution"
+            );
+            return ExitCode::from(2);
+        }
+        let policy = config.policy();
+        let factory = Arc::new(CliDriverFactory {
+            driver_name: config.driver.clone(),
+            dynamic_approval: config.dynamic_approval,
+        });
+        let contributor = Arc::new(
+            SandboxContributor::with_driver_factory(factory, policy)
+                .with_strict(config.strict_permissions),
+        );
+        let adapter = Arc::new(CodingAgentSandboxContributor { inner: contributor });
+        let options =
+            loom_coding_agent::SessionOptions::default().with_execution_contributor(adapter);
+        let code = loom_coding_agent::frontend::cli::run_with(harness_args, options).await;
+        return ExitCode::from(code.clamp(0, 255) as u8);
+    }
+
     let interactive =
         config.dynamic_approval && std::io::IsTerminal::is_terminal(&std::io::stdin());
     let broker: Option<Arc<dyn NetworkApprovalBroker>> = if interactive {
@@ -1073,6 +1209,38 @@ credentials = [
         assert!(parsed.escalate);
         assert_eq!(parsed.mode, SandboxMode::WorkspaceWrite);
         assert_eq!(parsed.command, vec!["echo".to_string(), "hi".to_string()]);
+    }
+
+    #[test]
+    fn split_args_routes_harness_flags_separately_from_sandbox_flags() {
+        let (sandbox, harness, sep) = split_sandbox_and_harness_args(&args(&[
+            "--sandbox-driver",
+            "seatbelt",
+            "-p",
+            "/sandbox status",
+            "--sandbox-strict-permissions=true",
+        ]));
+        assert!(!sep);
+        assert_eq!(
+            sandbox,
+            args(&[
+                "--sandbox-driver",
+                "seatbelt",
+                "--sandbox-strict-permissions=true"
+            ])
+        );
+        assert_eq!(harness, args(&["-p", "/sandbox status"]));
+
+        let (sandbox, harness, sep) = split_sandbox_and_harness_args(&args(&[
+            "--sandbox-driver",
+            "seatbelt",
+            "--",
+            "echo",
+            "hi",
+        ]));
+        assert!(sep);
+        assert!(harness.is_empty());
+        assert_eq!(sandbox.len(), 5);
     }
 
     #[tokio::test]

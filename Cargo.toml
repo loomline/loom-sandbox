@@ -32,7 +32,8 @@ loom-runtime = { path = "../loom-harness/crates/loom-runtime" }
 loom-ui-contract = { path = "../loom-harness/crates/loom-ui-contract" }
 loom-protocol = { path = "../loom-harness/crates/loom-protocol" }
 loom-app-server = { path = "../loom-harness/crates/loom-app-server" }
-loom-embed = { path = "../loom-harness/crates/loom-embed", default-features = false, features = ["tools"] }
+loom-embed = { path = "../loom-harness/crates/loom-embed", default-features = false, features = ["tools", "tasks", "app-server"] }
+loom-coding-agent = { path = "../loom-harness/crates/loom-coding-agent" }
 
 loom-sandbox-core = { path = "crates/loom-sandbox-core" }
 loom-sandbox-proxy = { path = "crates/loom-sandbox-proxy" }

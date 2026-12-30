@@ -10,7 +10,9 @@ path = "src/main.rs"
 [dependencies]
 async-trait.workspace = true
 loom-sandbox-container.workspace = true
+loom-coding-agent.workspace = true
 loom-core.workspace = true
+loom-runtime.workspace = true
 loom-sandbox-core.workspace = true
 loom-sandbox-loom.workspace = true
 loom-sandbox-os.workspace = true
